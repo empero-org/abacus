@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.8.2 — 2026-11-30
+
+Model-first configuration and a unified `/model` picker replace the old
+profile layer, alongside harness efficiency upgrades and an indexed session
+store.
+
+- **Model-first configuration (v4).** Existing v2/v3 `config.toml` files
+  migrate automatically (keeping a `.bak` copy) to top-level `model`,
+  `effort`, `roles`, `favorites`, `recent_models`, and optional per-model
+  overrides under `[models."provider/model"]`. `--profile` and `abacus
+  profiles` remain as hidden aliases.
+- **Unified `/model` picker.** Live fuzzy search across every configured
+  provider at once, with provider filter pills, Pinned/Recent/All sections,
+  `^P` pinning, inline effort cycling, and `^A` to add a provider.
+- **Simplified `/config` & provider editor.** The Model tab groups active
+  model, effort, and background roles with a collapsible Advanced overrides
+  section; the provider editor shows 6 essential rows with a collapsible
+  Advanced connection section.
+- **`app-server` Desktop parity.** Added `models/list`, `model/select`,
+  `model/favorite`, `model/overrides/save`, `roles/set`, and
+  `thread/model/updated` while keeping backwards-compatible shims.
+- **Workspace-aware `VerificationLedger` & deferred `handle_*` loading.**
+  Read-only shell checks no longer wipe the dedup ledger when no files change,
+  and `handle_*` tool schemas load on demand after the first bound payload.
+- **Faster `--mode auto` safety reviewer.** Reviewer calls clear high
+  reasoning effort, cap output tokens, compact intent context, normalize
+  `bash` cache keys, and recognize Windows read-only inspection commands.
+- **Windows shell DX & `glob` path normalization.** `glob` normalizes path
+  separators to `/` across platforms, and `cmd.exe` tool descriptions and
+  failure output include quoting guidance.
+- **Session metadata `.index` cache & exact-UUID fast path.** Listing large
+  session stores skips re-parsing unchanged files, and opening a session by
+  UUID loads it directly without scanning the workspace directory.
+
 ## 0.8.0 — 2026-11-16
 
 Web search runs on Firecrawl when nothing else is set up, and Bing is gone:
