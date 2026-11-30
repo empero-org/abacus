@@ -2062,11 +2062,28 @@ mod tests {
         let pidfile = dir.path().join("pid");
         let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
         let call = tool_call("bash", serde_json::json!({ "command": command }).to_string());
-        let run = tools.execute(&call);
-        // Long enough to start the sleep, far short of it finishing.
-        assert!(tokio::time::timeout(Duration::from_millis(1500), run).await.is_err());
-
-        let pid = fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+        let pid = {
+            let run = tools.execute(&call);
+            tokio::pin!(run);
+            // Wait until the login shell has actually started `sleep` and written
+            // its PID before abandoning the command, so heavy CI load never races
+            // shell startup against a fixed timeout.
+            tokio::select! {
+                output = &mut run => panic!("command finished before being abandoned: {output}"),
+                pid = async {
+                    for _ in 0..200 {
+                        if let Ok(text) = fs::read_to_string(&pidfile) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                                return trimmed.to_owned();
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    panic!("timed out waiting for {} to be written", pidfile.display());
+                } => pid,
+            }
+        };
         let alive = || StdCommand::new("kill").args(["-0", &pid]).status().is_ok_and(|status| status.success());
         for _ in 0..40 {
             if !alive() {
