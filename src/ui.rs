@@ -303,19 +303,35 @@ pub fn auto_glyphs(term_is_bare: bool, console_utf8: bool) -> &'static Glyphs {
     if term_is_bare || !console_utf8 { &Glyphs::ASCII } else { &Glyphs::UNICODE }
 }
 
+/// Resolve the effective glyph preset from a configured `choice` and the
+/// optional `ABACUS_GLYPHS` / `ABACUS_ASCII` environment overrides.
+fn resolve_glyph_choice(choice: GlyphChoice, glyphs_env: Option<&str>, ascii_env: Option<&str>) -> GlyphChoice {
+    if let Some(value) = glyphs_env
+        && let Some(parsed) = GlyphChoice::parse(value)
+    {
+        return parsed;
+    }
+    if ascii_env.is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes")) {
+        return GlyphChoice::Ascii;
+    }
+    choice
+}
+
 /// The environment's say in the matter, which overrides the setting.
 ///
 /// `ABACUS_GLYPHS` names a preset outright. `ABACUS_ASCII=1` predates it and
 /// still forces the fallback, because it is in people's shell profiles.
 fn glyph_override() -> Option<GlyphChoice> {
-    if let Ok(value) = std::env::var("ABACUS_GLYPHS")
-        && let Some(choice) = GlyphChoice::parse(&value)
+    let glyphs_env = std::env::var("ABACUS_GLYPHS").ok();
+    let ascii_env = std::env::var("ABACUS_ASCII").ok();
+    let resolved = resolve_glyph_choice(GlyphChoice::Auto, glyphs_env.as_deref(), ascii_env.as_deref());
+    if glyphs_env.as_deref().and_then(GlyphChoice::parse).is_some()
+        || ascii_env.as_deref().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
     {
-        return Some(choice);
+        Some(resolved)
+    } else {
+        None
     }
-    let forced =
-        std::env::var("ABACUS_ASCII").map(|value| matches!(value.trim(), "1" | "true" | "yes")).unwrap_or(false);
-    forced.then_some(GlyphChoice::Ascii)
 }
 
 /// The active preset, as an index into the tables below. An atomic rather than
@@ -1382,10 +1398,6 @@ pub fn welcome(info: &Welcome<'_>, width: usize) -> Vec<Line<'static>> {
 mod tests {
     use super::*;
 
-    /// Glyph selection reads process-wide environment variables, which the
-    /// test harness would otherwise let two tests write underneath each other.
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn plain(line: &Line<'_>) -> String {
         line.spans.iter().map(|span| span.content.as_ref()).collect()
     }
@@ -1610,34 +1622,17 @@ mod tests {
 
     #[test]
     fn the_glyph_preset_is_chosen_by_setting_then_overridden_by_the_environment() {
-        let _guard = ENV.lock().unwrap_or_else(|error| error.into_inner());
-        unsafe {
-            std::env::remove_var("ABACUS_GLYPHS");
-            std::env::remove_var("ABACUS_ASCII");
-        }
         assert_eq!(GlyphChoice::parse("nerd-font"), Some(GlyphChoice::Nerd));
         assert_eq!(GlyphChoice::parse("shiny"), None);
-        set_glyphs(GlyphChoice::Nerd);
-        assert_eq!(glyphs().ok, Glyphs::NERD.ok);
-        set_glyphs(GlyphChoice::Unicode);
-        assert_eq!(glyphs().ok, Glyphs::UNICODE.ok);
+        assert_eq!(resolve_glyph_choice(GlyphChoice::Nerd, None, None).resolve().ok, Glyphs::NERD.ok);
+        assert_eq!(resolve_glyph_choice(GlyphChoice::Unicode, None, None).resolve().ok, Glyphs::UNICODE.ok);
         // The environment wins: a shell that has said "no fancy glyphs" is not
         // talked out of it by a settings file.
-        unsafe {
-            std::env::set_var("ABACUS_ASCII", "1");
-        }
-        set_glyphs(GlyphChoice::Nerd);
-        assert_eq!(glyphs().ok, Glyphs::ASCII.ok);
-        unsafe {
-            std::env::set_var("ABACUS_GLYPHS", "unicode");
-        }
-        set_glyphs(GlyphChoice::Ascii);
-        assert_eq!(glyphs().ok, Glyphs::UNICODE.ok);
-        unsafe {
-            std::env::remove_var("ABACUS_GLYPHS");
-            std::env::remove_var("ABACUS_ASCII");
-        }
-        set_glyphs(GlyphChoice::Auto);
+        assert_eq!(resolve_glyph_choice(GlyphChoice::Nerd, None, Some("1")).resolve().ok, Glyphs::ASCII.ok);
+        assert_eq!(
+            resolve_glyph_choice(GlyphChoice::Ascii, Some("unicode"), Some("1")).resolve().ok,
+            Glyphs::UNICODE.ok
+        );
     }
 
     /// A Windows console that could not be switched to UTF-8 decodes output
