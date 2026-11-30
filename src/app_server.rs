@@ -937,7 +937,9 @@ impl App {
                 }
                 self.settings.save(&self.config.paths)?;
                 self.reapply_model()?;
-                Ok(json!({"removedModels": removed, "removedProfiles": removed, "providers": self.provider_rows(), "state": self.config_state()}))
+                Ok(
+                    json!({"removedModels": removed, "removedProfiles": removed, "providers": self.provider_rows(), "state": self.config_state()}),
+                )
             }
             "provider/models" => {
                 let id = params["id"].as_str().ok_or_else(|| anyhow!("id required"))?;
@@ -1436,9 +1438,8 @@ impl App {
             )),
             Some(_) => return Err(anyhow!("reasoningEffort must be a string or null")),
         };
-        let tool_format = params.get("toolFormat").map(|v| {
-            v.as_str().map(str::to_owned).filter(|f| !f.is_empty() && f != "auto")
-        });
+        let tool_format =
+            params.get("toolFormat").map(|v| v.as_str().map(str::to_owned).filter(|f| !f.is_empty() && f != "auto"));
         let upstreams = params.get("upstreams").map(string_list);
         let allow_fallbacks = params.get("allowFallbacks").and_then(Value::as_bool);
 

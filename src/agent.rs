@@ -1796,10 +1796,7 @@ impl VerificationLedger {
     }
 
     fn is_eligible(call: &ToolCall) -> bool {
-        if matches!(
-            call.name.as_str(),
-            "read_file" | "glob" | "grep" | "git_status" | "git_diff" | "git_log"
-        ) {
+        if matches!(call.name.as_str(), "read_file" | "glob" | "grep" | "git_status" | "git_diff" | "git_log") {
             return true;
         }
         if call.name == "bash"
@@ -2556,11 +2553,7 @@ mod tests {
         fs::write(&file, "hello").unwrap();
 
         let mut ledger = VerificationLedger::new(dir.path());
-        let read_call = ToolCall {
-            id: "1".into(),
-            name: "read_file".into(),
-            arguments: r#"{"path":"a.txt"}"#.into(),
-        };
+        let read_call = ToolCall { id: "1".into(), name: "read_file".into(), arguments: r#"{"path":"a.txt"}"#.into() };
         assert!(ledger.check(&read_call).is_none());
         ledger.record(&read_call, "hello");
         assert!(ledger.check(&read_call).is_some(), "identical read at same workspace state is deduplicated");

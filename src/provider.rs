@@ -326,12 +326,7 @@ impl Provider {
     /// verdict returns in seconds rather than burning thousands of thinking
     /// tokens on the main model.
     pub fn for_review(&self) -> Provider {
-        Provider {
-            reasoning_effort: None,
-            max_output_tokens: Some(256),
-            anthropic_max_tokens: 256,
-            ..self.clone()
-        }
+        Provider { reasoning_effort: None, max_output_tokens: Some(256), anthropic_max_tokens: 256, ..self.clone() }
     }
 
     /// A sibling on another provider. The ledger, session id and stream gate

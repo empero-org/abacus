@@ -50,8 +50,7 @@ const INSPECT_VERBS: &[&str] = &[
     "printenv", "uname", "hostname", "uptime", "whoami", "id", "ps", "free", "nproc", "lscpu", "lsblk", "groups",
     "sleep", "true", "false", "test", "nm", "objdump", "readelf", "ldd", "strip", "size", "otool", "pytest", "tsc",
     "mypy", "ruff", "eslint", "shellcheck", "clippy-driver", "rustc", "rustfmt", "gofmt", "golangci-lint", "terraform",
-    "helm", "kubectl",
-    // Windows cmd.exe & PowerShell read-only inspection verbs
+    "helm", "kubectl", // Windows cmd.exe & PowerShell read-only inspection verbs
     "dir", "findstr", "where", "ver", "vol", "get-childitem", "get-content", "select-string", "get-location",
 ];
 

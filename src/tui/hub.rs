@@ -18,13 +18,7 @@ pub(super) fn draw_model_hub(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Pick::Use => None,
     };
     let hints: &[(&str, &str)] = match assigning {
-        Some(_) => &[
-            ("enter", "assign"),
-            ("tab", "provider"),
-            ("^X", "inherit"),
-            ("^R", "refresh"),
-            ("esc", "back"),
-        ],
+        Some(_) => &[("enter", "assign"), ("tab", "provider"), ("^X", "inherit"), ("^R", "refresh"), ("esc", "back")],
         None => &[
             ("enter", "switch"),
             ("tab", "provider"),
@@ -38,11 +32,7 @@ pub(super) fn draw_model_hub(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let title = match assigning {
         Some(role) => format!("MODEL · choose {}", role.to_ascii_lowercase()),
         None => {
-            let effort = app
-                .config
-                .reasoning_effort
-                .map(|e| format!(" · effort: {}", e.label()))
-                .unwrap_or_default();
+            let effort = app.config.reasoning_effort.map(|e| format!(" · effort: {}", e.label())).unwrap_or_default();
             format!("MODELS{effort}")
         }
     };
@@ -86,7 +76,8 @@ pub(super) fn draw_model_hub(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let body = Rect { y: body_y, height: body_height, ..inner };
 
     let active_ref = app.hub_active_ref(hub);
-    let list = crate::model_hub::build_list(&app.settings, &app.catalogs, hub.current_filter(), &hub.search, &active_ref);
+    let list =
+        crate::model_hub::build_list(&app.settings, &app.catalogs, hub.current_filter(), &hub.search, &active_ref);
     let list_height = body.height.saturating_sub(HUB_DETAIL_ROWS) as usize;
     app.hub_rows.set(list_height.max(1));
 
@@ -118,10 +109,7 @@ pub(super) fn draw_model_hub(frame: &mut Frame<'_>, area: Rect, app: &App) {
             let rect = Rect { y: body.y + lines.len() as u16, height: 1, ..body };
             match row {
                 ListRow::Section(label) => {
-                    lines.push(Line::from(vec![
-                        Span::raw("  "),
-                        bold(label.to_ascii_uppercase(), rail()),
-                    ]));
+                    lines.push(Line::from(vec![Span::raw("  "), bold(label.to_ascii_uppercase(), rail())]));
                 }
                 ListRow::Model(idx) => {
                     let entry = &list.entries[*idx];
@@ -255,7 +243,8 @@ pub(super) fn handle_model_hub_key(app: &mut App, key: KeyEvent) {
     };
     let visible = app.hub_rows.get().max(1);
     let active_ref = app.hub_active_ref(&hub);
-    let list = crate::model_hub::build_list(&app.settings, &app.catalogs, hub.current_filter(), &hub.search, &active_ref);
+    let list =
+        crate::model_hub::build_list(&app.settings, &app.catalogs, hub.current_filter(), &hub.search, &active_ref);
 
     match key.code {
         KeyCode::Esc => {
@@ -306,11 +295,7 @@ pub(super) fn handle_model_hub_key(app: &mut App, key: KeyEvent) {
                 let reference = entry.reference.clone();
                 let pinned = app.settings.toggle_favorite(&reference);
                 let _ = app.settings.save(&app.config.paths);
-                app.status = if pinned {
-                    format!("pinned {reference}")
-                } else {
-                    format!("unpinned {reference}")
-                };
+                app.status = if pinned { format!("pinned {reference}") } else { format!("unpinned {reference}") };
             }
         }
         KeyCode::Char('e') if ctrl(key, 'e') => {
@@ -341,7 +326,9 @@ pub(super) fn handle_model_hub_key(app: &mut App, key: KeyEvent) {
                 hub.reset_body();
             }
         }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
             if let Some(hub) = app.model_hub.as_mut() {
                 hub.search.push(ch);
                 hub.reset_body();
@@ -504,8 +491,13 @@ impl App {
             return;
         };
         let active_ref = self.hub_active_ref(&hub);
-        let list =
-            crate::model_hub::build_list(&self.settings, &self.catalogs, hub.current_filter(), &hub.search, &active_ref);
+        let list = crate::model_hub::build_list(
+            &self.settings,
+            &self.catalogs,
+            hub.current_filter(),
+            &hub.search,
+            &active_ref,
+        );
         let Some(entry) = list.entries.get(hub.selected) else {
             return;
         };

@@ -511,12 +511,8 @@ impl Config {
             return Ok(config);
         }
 
-        let requested = cli
-            .model
-            .as_deref()
-            .or(cli.profile.as_deref())
-            .map(str::trim)
-            .filter(|model| !model.is_empty());
+        let requested =
+            cli.model.as_deref().or(cli.profile.as_deref()).map(str::trim).filter(|model| !model.is_empty());
         let reference = match requested {
             Some(model) => settings.qualify(model),
             None => {
@@ -541,8 +537,10 @@ impl Config {
             cli.context_window.or(overrides.context_window),
             cli.max_output_tokens.or(overrides.max_output_tokens),
         );
-        config.tool_format =
-            cli.tool_format.or_else(|| overrides.tool_format.as_deref().and_then(ToolFormat::parse)).unwrap_or_default();
+        config.tool_format = cli
+            .tool_format
+            .or_else(|| overrides.tool_format.as_deref().and_then(ToolFormat::parse))
+            .unwrap_or_default();
         config.model = target.model;
         config.apply_model_settings(settings, &reference, credentials);
         Ok(config)
@@ -999,7 +997,9 @@ impl Settings {
             _ => {
                 let fallback = self
                     .active_provider()
-                    .or_else(|| (self.providers.len() == 1).then(|| self.providers.keys().next().map(String::as_str)).flatten())
+                    .or_else(|| {
+                        (self.providers.len() == 1).then(|| self.providers.keys().next().map(String::as_str)).flatten()
+                    })
                     .unwrap_or("");
                 if fallback.is_empty() { model.to_owned() } else { join_ref(fallback, model) }
             }
@@ -1089,10 +1089,7 @@ fn migrate_v3(table: &mut toml::Table) {
         return;
     };
     let profiles: BTreeMap<String, LegacyProfile> = profiles_val.try_into().unwrap_or_default();
-    let active = profiles
-        .get(&default_profile)
-        .or_else(|| profiles.values().next())
-        .cloned();
+    let active = profiles.get(&default_profile).or_else(|| profiles.values().next()).cloned();
 
     let mut favorites: Vec<String> = Vec::new();
     let mut recent: Vec<String> = Vec::new();

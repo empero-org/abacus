@@ -735,19 +735,11 @@ fn switching_models_applies_per_model_token_limits() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
     app.settings.models.insert(
         "test/claude".into(),
-        ModelSettings {
-            context_window: Some(1_000_000),
-            max_output_tokens: Some(64_000),
-            ..ModelSettings::default()
-        },
+        ModelSettings { context_window: Some(1_000_000), max_output_tokens: Some(64_000), ..ModelSettings::default() },
     );
     app.settings.models.insert(
         "test/codestral".into(),
-        ModelSettings {
-            context_window: Some(128_000),
-            max_output_tokens: Some(8_000),
-            ..ModelSettings::default()
-        },
+        ModelSettings { context_window: Some(128_000), max_output_tokens: Some(8_000), ..ModelSettings::default() },
     );
 
     app.use_model("test/claude");

@@ -934,9 +934,8 @@ mod tests {
         fs::create_dir(&workspace).unwrap();
         let store = SessionStore::new(&paths, workspace);
 
-        let mut session = store
-            .create("test/m".into(), "test/m".into(), vec![json!({"role":"system","content":"sys"})])
-            .unwrap();
+        let mut session =
+            store.create("test/m".into(), "test/m".into(), vec![json!({"role":"system","content":"sys"})]).unwrap();
         let first = store.list().unwrap();
         assert_eq!(first.len(), 1);
         assert!(store.directory.join(HEADER_INDEX_FILE).exists(), "index file written on first list");

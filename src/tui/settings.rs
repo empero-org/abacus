@@ -240,31 +240,19 @@ pub(super) const MODEL_ADVANCED_FIELDS: &[Setting] = &[
 /// Essential provider editor rows, shown by default.
 pub(super) const PROVIDER_FIELDS: &[Setting] = &[
     typed(ConfigKey::ProviderName, "Name", "Display name for this provider. Its id in model names stays fixed."),
-    typed(
-        ConfigKey::ProviderUrl,
-        "Base URL",
-        "The API root, /v1 included where the API has one.",
-    ),
+    typed(ConfigKey::ProviderUrl, "Base URL", "The API root, /v1 included where the API has one."),
     typed(
         ConfigKey::ApiKey,
         "API key",
         "Stored in credentials.toml with owner-only permissions, never in settings. Blank removes it.",
     ),
-    toggled(
-        ConfigKey::Discover,
-        "Models",
-        "Enter refreshes and opens this provider's models in /model.",
-    ),
+    toggled(ConfigKey::Discover, "Models", "Enter refreshes and opens this provider's models in /model."),
     toggled(
         ConfigKey::ProviderAdvanced,
         "Advanced connection",
         "Protocol, env key variable, custom auth headers, token command, extra headers/body overrides, and extra models.",
     ),
-    toggled(
-        ConfigKey::RemoveProvider,
-        "Remove provider",
-        "Removes the provider and its stored key. Enter twice.",
-    ),
+    toggled(ConfigKey::RemoveProvider, "Remove provider", "Removes the provider and its stored key. Enter twice."),
 ];
 
 /// Power-user provider rows, shown when "Advanced connection" is expanded.
@@ -365,8 +353,8 @@ const TOOL_FORMATS: &[&str] =
 
 pub(super) fn validate_settings(settings: &Settings) -> Result<()> {
     if !settings.model.trim().is_empty() {
-        let (provider, _) = crate::providers::split_ref(&settings.model)
-            .context("the active model is not written provider/model")?;
+        let (provider, _) =
+            crate::providers::split_ref(&settings.model).context("the active model is not written provider/model")?;
         let provider = settings
             .providers
             .get(provider)
@@ -454,10 +442,8 @@ impl App {
         if let Some(field) = field {
             let rows = self.config_rows();
             if let Some(panel) = &mut self.config_panel {
-                panel.selected = rows
-                    .iter()
-                    .position(|row| matches!(row, ConfigRow::Setting(s) if s.key == field))
-                    .unwrap_or(0);
+                panel.selected =
+                    rows.iter().position(|row| matches!(row, ConfigRow::Setting(s) if s.key == field)).unwrap_or(0);
             }
             self.begin_config_edit(field);
         }
@@ -483,10 +469,8 @@ impl App {
             rows.push(ConfigRow::AddProvider);
             return rows;
         }
-        let mut rows: Vec<ConfigRow> = SETTINGS
-            .get(panel.tab)
-            .map(|(_, rows)| rows.iter().map(ConfigRow::Setting).collect())
-            .unwrap_or_default();
+        let mut rows: Vec<ConfigRow> =
+            SETTINGS.get(panel.tab).map(|(_, rows)| rows.iter().map(ConfigRow::Setting).collect()).unwrap_or_default();
         if panel.tab == MODEL_TAB && panel.show_advanced {
             let is_openrouter = self.config.connection.provider == "openrouter"
                 || self.config.connection.base_url.contains("openrouter.ai");
@@ -910,18 +894,11 @@ impl App {
     /// is not always how the row shows it.
     fn config_edit_seed(&self, key: ConfigKey) -> String {
         let provider = self.edited_provider_id().and_then(|id| self.settings.providers.get(&id).cloned());
-        let overrides = self
-            .active_model_ref()
-            .ok()
-            .map(|reference| self.settings.model_settings(&reference))
-            .unwrap_or_default();
+        let overrides =
+            self.active_model_ref().ok().map(|reference| self.settings.model_settings(&reference)).unwrap_or_default();
         match key {
-            ConfigKey::ContextWindow => {
-                overrides.context_window.map(|tokens| tokens.to_string()).unwrap_or_default()
-            }
-            ConfigKey::MaxOutput => {
-                overrides.max_output_tokens.map(|tokens| tokens.to_string()).unwrap_or_default()
-            }
+            ConfigKey::ContextWindow => overrides.context_window.map(|tokens| tokens.to_string()).unwrap_or_default(),
+            ConfigKey::MaxOutput => overrides.max_output_tokens.map(|tokens| tokens.to_string()).unwrap_or_default(),
             ConfigKey::Upstreams => overrides.upstreams.join(", "),
             ConfigKey::ProviderName => provider.map(|provider| provider.name).unwrap_or_default(),
             ConfigKey::ProviderUrl => provider.map(|provider| provider.base_url).unwrap_or_default(),
@@ -1092,10 +1069,7 @@ impl App {
 
     pub(super) fn config_value(&self, key: ConfigKey) -> String {
         let model_ref = self.active_model_ref().ok();
-        let overrides = model_ref
-            .as_deref()
-            .map(|r| self.settings.model_settings(r))
-            .unwrap_or_default();
+        let overrides = model_ref.as_deref().map(|r| self.settings.model_settings(r)).unwrap_or_default();
         let provider_id = self.edited_provider_id();
         let provider = provider_id.as_ref().and_then(|id| self.settings.providers.get(id));
         let unset = |value: Option<String>, fallback: &str| {
@@ -1115,10 +1089,9 @@ impl App {
         let expanded = self.config_panel.as_ref().is_some_and(|panel| panel.show_advanced);
         match key {
             ConfigKey::Model => model_ref.unwrap_or_else(|| self.config.model_ref()),
-            ConfigKey::Effort => self
-                .config
-                .reasoning_effort
-                .map_or("auto".to_owned(), |effort| effort.label().to_owned()),
+            ConfigKey::Effort => {
+                self.config.reasoning_effort.map_or("auto".to_owned(), |effort| effort.label().to_owned())
+            }
             ConfigKey::ModelAdvanced => {
                 if expanded {
                     "▾ hide".to_owned()
@@ -1128,7 +1101,11 @@ impl App {
                 }
             }
             ConfigKey::ProviderAdvanced => {
-                if expanded { "▾ hide".to_owned() } else { "▸ show (protocol, headers, body, extra models)".to_owned() }
+                if expanded {
+                    "▾ hide".to_owned()
+                } else {
+                    "▸ show (protocol, headers, body, extra models)".to_owned()
+                }
             }
             ConfigKey::ContextWindow => match overrides.context_window {
                 Some(tokens) => ui::format_count(tokens as u64),

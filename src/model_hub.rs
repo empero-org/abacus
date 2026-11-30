@@ -120,19 +120,9 @@ impl ModelHub {
     pub fn new(settings: &Settings) -> Self {
         let mut filters = vec![ProviderFilter::All];
         for (id, provider) in &settings.providers {
-            filters.push(ProviderFilter::Provider {
-                id: id.clone(),
-                name: provider.display_name(id).to_owned(),
-            });
+            filters.push(ProviderFilter::Provider { id: id.clone(), name: provider.display_name(id).to_owned() });
         }
-        Self {
-            filters,
-            filter_index: 0,
-            search: String::new(),
-            selected: 0,
-            window: 0,
-            pick: Pick::Use,
-        }
+        Self { filters, filter_index: 0, search: String::new(), selected: 0, window: 0, pick: Pick::Use }
     }
 
     /// Open the picker pre-filled with a search query.
@@ -215,17 +205,11 @@ impl ModelHub {
             return;
         }
         self.selected = self.selected.min(len - 1);
-        let row_pos = list
-            .rows
-            .iter()
-            .position(|row| matches!(row, ListRow::Model(idx) if *idx == self.selected))
-            .unwrap_or(0);
+        let row_pos =
+            list.rows.iter().position(|row| matches!(row, ListRow::Model(idx) if *idx == self.selected)).unwrap_or(0);
         // Include a section header directly above row_pos when scrolling up to the first item in a section.
-        let desired_top = if row_pos > 0 && matches!(list.rows[row_pos - 1], ListRow::Section(_)) {
-            row_pos - 1
-        } else {
-            row_pos
-        };
+        let desired_top =
+            if row_pos > 0 && matches!(list.rows[row_pos - 1], ListRow::Section(_)) { row_pos - 1 } else { row_pos };
         let max_window = list.rows.len().saturating_sub(visible);
         self.window = self.window.min(max_window);
         if desired_top < self.window {
@@ -254,7 +238,7 @@ pub fn build_list(
     // Index every discovered card by `provider/model`.
     let mut card_map: HashMap<String, ModelCard> = HashMap::new();
     let mut catalog_refs: Vec<String> = Vec::new();
-    for (id, _) in &settings.providers {
+    for id in settings.providers.keys() {
         if !provider_matches(id) {
             continue;
         }
@@ -306,7 +290,8 @@ pub fn build_list(
             .chain(std::iter::once(&active_ref.to_owned()))
             .chain(catalog_refs.iter())
         {
-            if !reference.is_empty() && seen.insert(reference.clone())
+            if !reference.is_empty()
+                && seen.insert(reference.clone())
                 && let Some(entry) = make_entry(reference)
             {
                 candidates.push(entry);
@@ -347,12 +332,8 @@ pub fn build_list(
     let mut list = ModelList::default();
     let mut placed: HashSet<String> = HashSet::new();
 
-    let pinned: Vec<ModelEntry> = settings
-        .favorites
-        .iter()
-        .filter(|r| placed.insert((*r).clone()))
-        .filter_map(|r| make_entry(r))
-        .collect();
+    let pinned: Vec<ModelEntry> =
+        settings.favorites.iter().filter(|r| placed.insert((*r).clone())).filter_map(|r| make_entry(r)).collect();
     if !pinned.is_empty() {
         list.rows.push(ListRow::Section("Pinned"));
         for entry in pinned {
@@ -388,11 +369,8 @@ pub fn build_list(
         }
     }
 
-    let all: Vec<ModelEntry> = catalog_refs
-        .into_iter()
-        .filter(|r| placed.insert(r.clone()))
-        .filter_map(|r| make_entry(&r))
-        .collect();
+    let all: Vec<ModelEntry> =
+        catalog_refs.into_iter().filter(|r| placed.insert(r.clone())).filter_map(|r| make_entry(&r)).collect();
     if !all.is_empty() {
         if !list.rows.is_empty() {
             list.rows.push(ListRow::Section("All models"));
