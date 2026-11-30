@@ -63,7 +63,7 @@ mod usage;
 use self::{draw::*, hub::*, keys::*, settings::*, usage::*};
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/profile", "Switch profile, or pick any model a provider serves"),
+    ("/model", "Search and switch models across all providers, pin favorites, or add a provider"),
     ("/providers", "Add or edit providers: URL, key, headers"),
     ("/mode", "AUTO reviews risky actions; YOLO runs everything"),
     ("/effort", "Reasoning effort: minimal, low, medium, high, xhigh, max, auto"),
@@ -264,25 +264,26 @@ struct UsagePanel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigKey {
-    // Profile tab: the active profile.
-    Profile,
-    ProfileName,
+    // Model tab.
     Model,
     Effort,
-    ContextWindow,
-    MaxOutput,
-    ToolFormat,
     AuxModel,
     ReviewModel,
     SubagentModel,
     CompactionModel,
+    ModelAdvanced,
+    ContextWindow,
+    MaxOutput,
+    ToolFormat,
     Upstreams,
     Fallbacks,
     // A provider, in the Providers tab's editor.
     ProviderName,
     ProviderUrl,
-    ProviderProtocol,
     ApiKey,
+    Discover,
+    ProviderAdvanced,
+    ProviderProtocol,
     ApiKeyEnv,
     AuthHeader,
     AuthFormat,
@@ -294,7 +295,6 @@ enum ConfigKey {
     RequestUrl,
     ModelsUrl,
     ExtraModels,
-    Discover,
     RemoveProvider,
     // Agent tab.
     Mode,
@@ -342,7 +342,12 @@ const fn toggled(key: ConfigKey, label: &'static str, help: &'static str) -> Set
 
 /// Every setting row there is, in every tab and the provider editor.
 fn settings() -> impl Iterator<Item = &'static Setting> {
-    SETTINGS.iter().flat_map(|(_, rows)| rows.iter()).chain(PROVIDER_FIELDS.iter())
+    SETTINGS
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .chain(MODEL_ADVANCED_FIELDS.iter())
+        .chain(PROVIDER_FIELDS.iter())
+        .chain(PROVIDER_ADVANCED_FIELDS.iter())
 }
 
 /// The row for `key`.
@@ -358,8 +363,11 @@ struct ConfigPanel {
     /// The provider open in the Providers tab's editor, by id. `None` lists
     /// them.
     provider: Option<String>,
+    /// Whether the collapsible Advanced section is expanded on the Model tab
+    /// or inside a provider editor.
+    show_advanced: bool,
     /// The provider editor's delete row has been pressed once; a second press
-    /// removes the provider and its profiles.
+    /// removes the provider.
     confirm_remove: bool,
 }
 
@@ -1076,11 +1084,9 @@ async fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut
                         if !form.sending {
                             form.input.insert_str(&text);
                         }
-                    } else if let Some(input) = app.model_hub.as_mut().and_then(|hub| match hub.prompt.as_mut() {
-                        Some(crate::model_hub::HubPrompt::Rename { input, .. }) => Some(input),
-                        _ => None,
-                    }) {
-                        input.insert_str(&text);
+                    } else if let Some(hub) = app.model_hub.as_mut() {
+                        hub.search.push_str(text.trim());
+                        hub.reset_body();
                     } else if let Some((_, input)) = app.config_panel.as_mut().and_then(|panel| panel.editing.as_mut())
                     {
                         input.insert_str(&text);
@@ -1293,11 +1299,10 @@ impl App {
         session_store: Option<SessionStore>,
         services: Arc<AgentServices>,
     ) -> Result<Self> {
-        // `--profile` picks the session's profile; a switch in /profile also
-        // makes the one switched to the default.
-        let follows_profile = settings.profiles.contains_key(&config.profile);
-        if follows_profile {
-            settings.default_profile = config.profile.clone();
+        // A session started on a configured provider follows `settings.model`.
+        let follows_profile = settings.providers.contains_key(&config.connection.provider);
+        if follows_profile && !config.model_ref().is_empty() {
+            settings.select_model(&config.model_ref());
         }
         settings.agent.max_steps = config.max_steps;
         settings.agent.tool_output_limit = config.tool_output_limit;

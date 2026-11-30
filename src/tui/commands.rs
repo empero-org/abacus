@@ -267,16 +267,18 @@ impl App {
         if !cleared && parsed.is_none() {
             return self.fail("Usage: /effort minimal|low|medium|high|xhigh|max|auto");
         }
-        if let Ok(profile) = self.active_profile_mut() {
-            profile.reasoning_effort = parsed;
+        self.settings.effort = parsed;
+        if !self.settings.model.trim().is_empty() {
+            let model_ref = self.settings.model.clone();
+            self.settings.update_model_settings(&model_ref, |m| m.reasoning_effort = None);
         }
         let described = label(parsed, "auto");
         let result = self.save_and_apply_settings();
         if self.report(result, format!("effort {described}"), "configuration error") {
             self.say(match parsed {
                 Some(_) => format!(
-                    "Reasoning effort set to {described}. Sent with every request on this \
-                     profile; models without reasoning ignore it."
+                    "Reasoning effort set to {described}. Sent with every request; \
+                     models without reasoning ignore it."
                 ),
                 None => "Reasoning effort cleared — the provider's own default applies.".to_owned(),
             });
@@ -293,8 +295,10 @@ impl App {
             Some(ReasoningEffort::Medium) => Some(ReasoningEffort::High),
             Some(ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max) => None,
         };
-        if let Ok(profile) = self.active_profile_mut() {
-            profile.reasoning_effort = next;
+        self.settings.effort = next;
+        if !self.settings.model.trim().is_empty() {
+            let model_ref = self.settings.model.clone();
+            self.settings.update_model_settings(&model_ref, |m| m.reasoning_effort = None);
         }
         let result = self.save_and_apply_settings();
         let label = next.map_or("auto", ReasoningEffort::label);
@@ -478,26 +482,19 @@ impl App {
         self.follow = true;
     }
 
-    /// `/profile` opens the profile hub; `/profile <name>` switches straight
-    /// to one, by its name or a unique part of it.
+    /// `/model` (or `/models`, `/profile`) opens the unified model picker;
+    /// `/model <provider/model>` switches directly when qualified, or opens the
+    /// picker pre-filtered to `<query>`.
     pub(super) fn profile_command(&mut self, argument: &str) {
         let argument = argument.trim();
         if argument.is_empty() {
             return self.open_model_hub();
         }
-        if self.settings.profiles.contains_key(argument) {
-            return self.switch_profile(argument);
+        if let Some((provider, _)) = crate::providers::split_ref(argument)
+            && self.settings.providers.contains_key(provider)
+        {
+            return self.use_model(argument);
         }
-        let needle = argument.to_ascii_lowercase();
-        let matches: Vec<String> =
-            self.settings.profiles.keys().filter(|name| name.to_ascii_lowercase().contains(&needle)).cloned().collect();
-        match matches.as_slice() {
-            [only] => {
-                let only = only.clone();
-                self.switch_profile(&only);
-            }
-            [] => self.fail(format!("No profile matches `{argument}`. /profile lists them.")),
-            several => self.fail(format!("`{argument}` matches {} — say which.", several.join(", "))),
-        }
+        self.open_model_hub_query(argument);
     }
 }

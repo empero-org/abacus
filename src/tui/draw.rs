@@ -185,12 +185,7 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if let Some(branch) = &app.git_branch {
         left.push(fg(format!("  {} {}", ui::glyphs().branch, ui::truncate(branch, 24)), muted()));
     }
-    // The profile only earns a place when it says more than the model does.
     let model = app.config.model_ref();
-    if app.config.profile != model && !app.config.profile.is_empty() {
-        left.push(ui::dot());
-        left.push(fg(ui::truncate(&app.config.profile, 24), muted()));
-    }
 
     let mut right = vec![fg(ui::truncate(&model, 40), muted())];
     // The effort Ctrl+T steps, so a press shows what it chose.
@@ -1131,7 +1126,7 @@ pub(super) fn draw_config(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 content
             }
             ConfigRow::Provider(id) => vec![
-                ui::state_mark(app.settings.active_profile().is_some_and(|profile| profile.provider() == id)),
+                ui::state_mark(app.settings.active_provider() == Some(id.as_str())),
                 Span::raw(" "),
                 Span::styled(format!("{id:<16}"), emphasis(selected)),
                 fg(

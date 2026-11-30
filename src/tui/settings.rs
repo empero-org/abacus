@@ -13,43 +13,22 @@ use super::*;
 /// one shows [`PROVIDER_FIELDS`].
 pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
     (
-        "Profile",
+        "Model",
         &[
-            toggled(
-                ConfigKey::Profile,
-                "Active profile",
-                "The model this session runs, and how. Enter opens /profile: switch, rename, delete, or pick any model.",
-            ),
-            typed(ConfigKey::ProfileName, "Name", "What the profile is called in pickers and with --profile."),
             toggled(
                 ConfigKey::Model,
                 "Model",
-                "provider/model this profile runs. Enter picks one from the providers' model lists.",
+                "The model this session runs (provider/model). Enter opens /model to search across all providers.",
             ),
             toggled(
                 ConfigKey::Effort,
                 "Reasoning effort",
-                "Enter steps auto → minimal → low → medium → high → xhigh → max. Auto leaves it to the provider; Ctrl+T steps it anywhere.",
-            ),
-            typed(
-                ConfigKey::ContextWindow,
-                "Context window",
-                "In tokens (accepts 128k / 1m). Blank detects it from the provider.",
-            ),
-            typed(
-                ConfigKey::MaxOutput,
-                "Max output tokens",
-                "Sent as max_tokens (accepts 8k / 64k). Blank detects it, or leaves it to the server — set it when the provider rejects the detected value.",
-            ),
-            toggled(
-                ConfigKey::ToolFormat,
-                "Tool-call format",
-                "How to read tool calls a model writes as text instead of native calls. Enter steps through them; auto detects.",
+                "Enter steps auto → minimal → low → medium → high → xhigh → max. Ctrl+T steps it anywhere.",
             ),
             toggled(
                 ConfigKey::AuxModel,
                 "Auxiliary model",
-                "Background calls — reading fetched pages and large outputs, drafts. Any provider. Enter picks, Del inherits the profile's model.",
+                "Background calls — reading fetched pages and large outputs, drafts. Any provider. Enter picks, Del inherits.",
             ),
             toggled(
                 ConfigKey::ReviewModel,
@@ -59,22 +38,17 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
             toggled(
                 ConfigKey::SubagentModel,
                 "Subagent model",
-                "Delegated agents that name no model themselves. Del inherits the profile's model.",
+                "Delegated agents that name no model themselves. Del inherits the active model.",
             ),
             toggled(
                 ConfigKey::CompactionModel,
                 "Compaction model",
                 "Writes the rolling summary of a long session — worth a capable model. Del inherits.",
             ),
-            typed(
-                ConfigKey::Upstreams,
-                "Upstream routing",
-                "OpenRouter only: which upstreams may serve the model, best first. `abacus upstreams` lists them.",
-            ),
             toggled(
-                ConfigKey::Fallbacks,
-                "Allow other upstreams",
-                "Off pins strictly — a request fails rather than landing on an unpinned upstream.",
+                ConfigKey::ModelAdvanced,
+                "Advanced overrides",
+                "Per-model context window, max output tokens, tool-call format, and OpenRouter upstream routing.",
             ),
         ],
     ),
@@ -227,28 +201,78 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
     ),
 ];
 
+/// Where the Model tab sits in [`SETTINGS`].
+pub(super) const MODEL_TAB: usize = 0;
+
 /// Where the Providers tab sits in [`SETTINGS`].
 pub(super) const PROVIDERS_TAB: usize = 1;
 
-/// The provider editor's rows, for the provider the Providers tab opened.
-/// Everything a request to it needs is here, so a provider never needs a
-/// hand-edited file.
+/// Per-model power-user overrides, hidden behind the "Advanced overrides" toggle
+/// on the Model tab until expanded.
+pub(super) const MODEL_ADVANCED_FIELDS: &[Setting] = &[
+    typed(
+        ConfigKey::ContextWindow,
+        "Context window",
+        "In tokens (accepts 128k / 1m). Blank detects it from the provider.",
+    ),
+    typed(
+        ConfigKey::MaxOutput,
+        "Max output tokens",
+        "Sent as max_tokens (accepts 8k / 64k). Blank detects it, or leaves it to the server.",
+    ),
+    toggled(
+        ConfigKey::ToolFormat,
+        "Tool-call format",
+        "How to read tool calls a model writes as text instead of native calls. Enter steps through them; auto detects.",
+    ),
+    typed(
+        ConfigKey::Upstreams,
+        "Upstream routing",
+        "OpenRouter only: which upstreams may serve the model, best first. `abacus upstreams` lists them.",
+    ),
+    toggled(
+        ConfigKey::Fallbacks,
+        "Allow other upstreams",
+        "Off pins strictly — a request fails rather than landing on an unpinned upstream.",
+    ),
+];
+
+/// Essential provider editor rows, shown by default.
 pub(super) const PROVIDER_FIELDS: &[Setting] = &[
-    typed(ConfigKey::ProviderName, "Name", "What pickers call this provider. Its id, in model names, stays fixed."),
+    typed(ConfigKey::ProviderName, "Name", "Display name for this provider. Its id in model names stays fixed."),
     typed(
         ConfigKey::ProviderUrl,
         "Base URL",
-        "The API root, /v1 included where the API has one. Requests go to /chat/completions, /responses or /v1/messages under it.",
-    ),
-    toggled(
-        ConfigKey::ProviderProtocol,
-        "Protocol",
-        "Chat Completions suits most providers; Responses is OpenAI's newer API; Anthropic is the Messages API.",
+        "The API root, /v1 included where the API has one.",
     ),
     typed(
         ConfigKey::ApiKey,
         "API key",
-        "Stored in credentials.toml with owner-only permissions, never in the settings, and never shown back. Blank removes it.",
+        "Stored in credentials.toml with owner-only permissions, never in settings. Blank removes it.",
+    ),
+    toggled(
+        ConfigKey::Discover,
+        "Models",
+        "Enter refreshes and opens this provider's models in /model.",
+    ),
+    toggled(
+        ConfigKey::ProviderAdvanced,
+        "Advanced connection",
+        "Protocol, env key variable, custom auth headers, token command, extra headers/body overrides, and extra models.",
+    ),
+    toggled(
+        ConfigKey::RemoveProvider,
+        "Remove provider",
+        "Removes the provider and its stored key. Enter twice.",
+    ),
+];
+
+/// Power-user provider rows, shown when "Advanced connection" is expanded.
+pub(super) const PROVIDER_ADVANCED_FIELDS: &[Setting] = &[
+    toggled(
+        ConfigKey::ProviderProtocol,
+        "Protocol",
+        "Chat Completions suits most providers; Responses is OpenAI's newer API; Anthropic is the Messages API.",
     ),
     typed(
         ConfigKey::ApiKeyEnv,
@@ -305,16 +329,6 @@ pub(super) const PROVIDER_FIELDS: &[Setting] = &[
         "Extra models",
         "Model ids to offer beside the listed ones, comma-separated — or instead of them, for an endpoint that lists none.",
     ),
-    toggled(
-        ConfigKey::Discover,
-        "Models",
-        "Enter asks the provider again and opens its list: pick a model to run it in a profile.",
-    ),
-    toggled(
-        ConfigKey::RemoveProvider,
-        "Remove provider",
-        "Removes the provider, its stored key, and every profile on it. Enter twice.",
-    ),
 ];
 
 /// One row of the config panel.
@@ -350,13 +364,13 @@ const TOOL_FORMATS: &[&str] =
     &["auto", "none", "hermes", "qwen", "llama3_json", "mistral", "glm", "kimi", "deepseek", "json"];
 
 pub(super) fn validate_settings(settings: &Settings) -> Result<()> {
-    if let Some(profile) = settings.profiles.get(&settings.default_profile) {
-        let (provider, _) = crate::providers::split_ref(&profile.model)
-            .context("the active profile's model is not written provider/model")?;
+    if !settings.model.trim().is_empty() {
+        let (provider, _) = crate::providers::split_ref(&settings.model)
+            .context("the active model is not written provider/model")?;
         let provider = settings
             .providers
             .get(provider)
-            .with_context(|| format!("the active profile's provider `{provider}` does not exist"))?;
+            .with_context(|| format!("the active model's provider `{provider}` does not exist"))?;
         reqwest::Url::parse(&provider.base_url).context("the provider's base URL is invalid")?;
     }
     crate::config::check_max_steps(settings.agent.max_steps)?;
@@ -416,22 +430,34 @@ impl App {
     }
 
     pub(super) fn open_config_tab(&mut self, tab: usize) {
-        self.config_panel =
-            Some(ConfigPanel { tab, selected: 0, editing: None, provider: None, confirm_remove: false });
+        self.config_panel = Some(ConfigPanel {
+            tab,
+            selected: 0,
+            editing: None,
+            provider: None,
+            show_advanced: false,
+            confirm_remove: false,
+        });
     }
 
     /// Open the provider editor for `id`, on `field` when one is given.
     pub(super) fn open_provider_editor(&mut self, id: &str, field: Option<ConfigKey>) {
+        let show_advanced = field.is_some_and(|f| PROVIDER_ADVANCED_FIELDS.iter().any(|s| s.key == f));
         self.config_panel = Some(ConfigPanel {
             tab: PROVIDERS_TAB,
             selected: 0,
             editing: None,
             provider: Some(id.to_owned()),
+            show_advanced,
             confirm_remove: false,
         });
         if let Some(field) = field {
+            let rows = self.config_rows();
             if let Some(panel) = &mut self.config_panel {
-                panel.selected = PROVIDER_FIELDS.iter().position(|setting| setting.key == field).unwrap_or(0);
+                panel.selected = rows
+                    .iter()
+                    .position(|row| matches!(row, ConfigRow::Setting(s) if s.key == field))
+                    .unwrap_or(0);
             }
             self.begin_config_edit(field);
         }
@@ -444,13 +470,34 @@ impl App {
         };
         if panel.tab == PROVIDERS_TAB {
             if panel.provider.is_some() {
-                return PROVIDER_FIELDS.iter().map(ConfigRow::Setting).collect();
+                let mut rows: Vec<ConfigRow> = Vec::new();
+                for s in PROVIDER_FIELDS {
+                    if s.key == ConfigKey::RemoveProvider && panel.show_advanced {
+                        rows.extend(PROVIDER_ADVANCED_FIELDS.iter().map(ConfigRow::Setting));
+                    }
+                    rows.push(ConfigRow::Setting(s));
+                }
+                return rows;
             }
             let mut rows: Vec<ConfigRow> = self.settings.providers.keys().cloned().map(ConfigRow::Provider).collect();
             rows.push(ConfigRow::AddProvider);
             return rows;
         }
-        SETTINGS.get(panel.tab).map(|(_, rows)| rows.iter().map(ConfigRow::Setting).collect()).unwrap_or_default()
+        let mut rows: Vec<ConfigRow> = SETTINGS
+            .get(panel.tab)
+            .map(|(_, rows)| rows.iter().map(ConfigRow::Setting).collect())
+            .unwrap_or_default();
+        if panel.tab == MODEL_TAB && panel.show_advanced {
+            let is_openrouter = self.config.connection.provider == "openrouter"
+                || self.config.connection.base_url.contains("openrouter.ai");
+            for s in MODEL_ADVANCED_FIELDS {
+                if !is_openrouter && matches!(s.key, ConfigKey::Upstreams | ConfigKey::Fallbacks) {
+                    continue;
+                }
+                rows.push(ConfigRow::Setting(s));
+            }
+        }
+        rows
     }
 
     /// Step the panel's tab, closing an open provider editor on the way.
@@ -460,6 +507,7 @@ impl App {
             panel.tab = (panel.tab as isize + delta).rem_euclid(count) as usize;
             panel.selected = 0;
             panel.provider = None;
+            panel.show_advanced = false;
             panel.editing = None;
             panel.confirm_remove = false;
         }
@@ -507,26 +555,25 @@ impl App {
         }
     }
 
-    /// Bring the running session in line with the settings: the active
-    /// profile — its provider, model, limits and roles — and the agent and
-    /// interface settings, without restarting.
+    /// Bring the running session in line with the settings: the active model
+    /// (its provider, limits, effort, routing, and background roles) and the
+    /// agent and interface settings, without restarting.
     pub(super) fn apply_settings(&mut self) -> Result<()> {
         validate_settings(&self.settings)?;
-        let before = (self.config.profile.clone(), self.config.model_ref(), self.config.model_limits);
-        let name = self.settings.default_profile.clone();
-        // A session started on an endpoint given on the command line has no
-        // stored profile to follow until one is chosen in /profile.
-        if self.follows_profile && self.settings.profiles.contains_key(&name) {
-            self.config.use_profile(&self.settings, &self.credentials, &name)?;
+        let before = (self.config.model_ref(), self.config.model_limits);
+        // A session started on an inline CLI `--base-url` has no stored provider
+        // to follow until a model is picked in `/model`.
+        if self.follows_profile && self.settings.is_configured() {
+            let reference = self.settings.model.clone();
+            self.config.use_model(&self.settings, &self.credentials, &reference)?;
         }
-        // Limits detected at startup stand while the profile and its model
-        // do and no override came or went.
-        let same = before.0 == self.config.profile && before.1 == self.config.model_ref();
+        // Limits detected at startup stand while the model does and no override came or went.
+        let same = before.0 == self.config.model_ref();
         if same
-            && before.2.source != crate::model_info::LimitSource::Override
+            && before.1.source != crate::model_info::LimitSource::Override
             && self.config.model_limits.source != crate::model_info::LimitSource::Override
         {
-            self.config.model_limits = before.2;
+            self.config.model_limits = before.1;
         }
         let (steps, output) = (crate::config::MAX_STEPS, crate::config::TOOL_OUTPUT_LIMIT);
         self.config.max_steps = self.settings.agent.max_steps.clamp(*steps.start(), *steps.end());
@@ -546,12 +593,12 @@ impl App {
         }
         // What was spent so far counts for the model it was spent on.
         if let Some(usage) = &self.usage
-            && before.1 != self.config.model_ref()
+            && before.0 != self.config.model_ref()
         {
             usage.note_model(&self.config.model);
         }
         // Another model has none of this session cached.
-        if before.1 != self.config.model_ref() {
+        if before.0 != self.config.model_ref() {
             self.cancel_idle_compaction();
         }
         let mut provider = Provider::with_tokens(&self.config, self.tokens.clone())?;
@@ -592,12 +639,13 @@ impl App {
         self.apply_settings()
     }
 
-    /// The active profile, to change. A session on an endpoint given on the
-    /// command line has none.
-    pub(super) fn active_profile_mut(&mut self) -> Result<&mut crate::config::Profile> {
-        let name = self.settings.default_profile.clone();
-        let profile = self.settings.profiles.get_mut(&name).filter(|_| self.follows_profile);
-        profile.context("this session runs an endpoint given on the command line; pick a profile with /profile first")
+    /// The active model reference, when this session follows configured settings.
+    fn active_model_ref(&self) -> Result<String> {
+        if self.follows_profile && !self.settings.model.trim().is_empty() {
+            Ok(self.settings.model.clone())
+        } else {
+            bail!("this session runs an inline endpoint; pick a model with /model first")
+        }
     }
 
     /// The provider the editor has open.
@@ -637,28 +685,32 @@ impl App {
         match row_role(setting.key) {
             Some("default") | None => {}
             Some(role) => {
-                let result = self.active_profile_mut().map(|profile| profile.set_role_model(role, None));
-                let result = result.and_then(|()| self.save_and_apply_settings());
-                self.report(result, format!("{}: inherits again", setting.label), "configuration error");
+                self.settings.set_role_model(role, None);
+                let result = self.save_and_apply_settings();
+                self.report(result, format!("{}: inherits default", setting.label), "configuration error");
             }
         }
     }
 
     pub(super) fn cycle_config_value(&mut self, key: ConfigKey) -> Result<()> {
+        if key == ConfigKey::Model {
+            self.open_model_hub();
+            return Ok(());
+        }
         if let Some(role) = row_role(key) {
-            self.active_profile_mut()?;
             self.open_role_picker(role);
             return Ok(());
         }
         match key {
-            ConfigKey::Profile => {
-                self.open_model_hub();
+            ConfigKey::ModelAdvanced | ConfigKey::ProviderAdvanced => {
+                if let Some(panel) = &mut self.config_panel {
+                    panel.show_advanced = !panel.show_advanced;
+                }
                 return Ok(());
             }
             ConfigKey::Effort => {
                 use crate::config::ReasoningEffort::{High, Low, Max, Medium, Minimal, XHigh};
-                let profile = self.active_profile_mut()?;
-                profile.reasoning_effort = match profile.reasoning_effort {
+                let next = match self.config.reasoning_effort {
                     None => Some(Minimal),
                     Some(Minimal) => Some(Low),
                     Some(Low) => Some(Medium),
@@ -667,17 +719,24 @@ impl App {
                     Some(XHigh) => Some(Max),
                     Some(Max) => None,
                 };
-            }
-            ConfigKey::ToolFormat => {
-                let profile = self.active_profile_mut()?;
-                let current = profile.tool_format.clone().unwrap_or_else(|| "auto".to_owned());
-                let next = TOOL_FORMATS.iter().position(|format| *format == current).map_or(0, |index| index + 1);
-                profile.tool_format = TOOL_FORMATS.get(next % TOOL_FORMATS.len()).map(|format| (*format).to_owned());
-                if profile.tool_format.as_deref() == Some("auto") {
-                    profile.tool_format = None;
+                self.settings.effort = next;
+                if let Ok(model_ref) = self.active_model_ref() {
+                    self.settings.update_model_settings(&model_ref, |m| m.reasoning_effort = None);
                 }
             }
-            ConfigKey::Fallbacks => toggle(&mut self.active_profile_mut()?.allow_fallbacks),
+            ConfigKey::ToolFormat => {
+                let model_ref = self.active_model_ref()?;
+                let current = self.settings.model_settings(&model_ref).tool_format.unwrap_or_else(|| "auto".to_owned());
+                let next = TOOL_FORMATS.iter().position(|format| *format == current).map_or(0, |index| index + 1);
+                let chosen = TOOL_FORMATS.get(next % TOOL_FORMATS.len()).map(|format| (*format).to_owned());
+                self.settings.update_model_settings(&model_ref, |m| {
+                    m.tool_format = chosen.filter(|f| f != "auto");
+                });
+            }
+            ConfigKey::Fallbacks => {
+                let model_ref = self.active_model_ref()?;
+                self.settings.update_model_settings(&model_ref, |m| toggle(&mut m.allow_fallbacks));
+            }
             ConfigKey::ProviderProtocol => {
                 let (_, provider) = self.edited_provider_mut()?;
                 provider.protocol = match provider.protocol {
@@ -801,9 +860,7 @@ impl App {
         Ok(())
     }
 
-    /// First Enter arms it, the second removes the provider, its key, and the
-    /// profiles on it. The session's own provider goes only when another
-    /// profile is left to switch to.
+    /// First Enter arms it, the second removes the provider and its stored key.
     fn remove_edited_provider(&mut self) -> Result<()> {
         let id = self.edited_provider_id().context("no provider is open")?;
         let armed = self.config_panel.as_ref().is_some_and(|panel| panel.confirm_remove);
@@ -811,20 +868,16 @@ impl App {
             if let Some(panel) = &mut self.config_panel {
                 panel.confirm_remove = true;
             }
-            let profiles = self.settings.profiles_on(&id).len();
-            self.status = format!("enter again to remove {id} and its {}", console_count(profiles, "profile"));
+            self.status = format!("enter again to remove provider {id}");
             return Ok(());
         }
-        let remaining = self.settings.profiles.len() - self.settings.profiles_on(&id).len();
-        if self.settings.profiles.get(&self.settings.default_profile).is_some_and(|profile| profile.provider() == id)
-            && remaining == 0
-        {
+        if self.settings.providers.len() <= 1 && self.settings.active_provider() == Some(id.as_str()) {
             if let Some(panel) = &mut self.config_panel {
                 panel.confirm_remove = false;
             }
-            bail!("every profile runs on {id}; add another provider and pick a model on it first");
+            bail!("{id} is the only configured provider; add another before removing it");
         }
-        let removed = self.settings.remove_provider(&id);
+        let _removed = self.settings.remove_provider(&id);
         crate::providers::drop_catalog(&self.config.paths, &id);
         self.catalogs.remove(&id);
         if self.credentials.keys.remove(&id).is_some() {
@@ -833,10 +886,11 @@ impl App {
         self.save_and_apply_settings()?;
         if let Some(panel) = &mut self.config_panel {
             panel.provider = None;
+            panel.show_advanced = false;
             panel.selected = 0;
             panel.confirm_remove = false;
         }
-        self.status = format!("removed {id} and {}", console_count(removed.len(), "profile"));
+        self.status = format!("removed provider {id}");
         Ok(())
     }
 
@@ -856,17 +910,19 @@ impl App {
     /// is not always how the row shows it.
     fn config_edit_seed(&self, key: ConfigKey) -> String {
         let provider = self.edited_provider_id().and_then(|id| self.settings.providers.get(&id).cloned());
-        let profile = self.settings.active_profile().filter(|_| self.follows_profile);
+        let overrides = self
+            .active_model_ref()
+            .ok()
+            .map(|reference| self.settings.model_settings(&reference))
+            .unwrap_or_default();
         match key {
-            ConfigKey::ProfileName => self.settings.default_profile.clone(),
             ConfigKey::ContextWindow => {
-                profile.and_then(|profile| profile.context_window).map(|tokens| tokens.to_string()).unwrap_or_default()
+                overrides.context_window.map(|tokens| tokens.to_string()).unwrap_or_default()
             }
-            ConfigKey::MaxOutput => profile
-                .and_then(|profile| profile.max_output_tokens)
-                .map(|tokens| tokens.to_string())
-                .unwrap_or_default(),
-            ConfigKey::Upstreams => profile.map(|profile| profile.upstreams.join(", ")).unwrap_or_default(),
+            ConfigKey::MaxOutput => {
+                overrides.max_output_tokens.map(|tokens| tokens.to_string()).unwrap_or_default()
+            }
+            ConfigKey::Upstreams => overrides.upstreams.join(", "),
             ConfigKey::ProviderName => provider.map(|provider| provider.name).unwrap_or_default(),
             ConfigKey::ProviderUrl => provider.map(|provider| provider.base_url).unwrap_or_default(),
             ConfigKey::ApiKeyEnv => provider.and_then(|provider| provider.api_key_env).unwrap_or_default(),
@@ -899,21 +955,20 @@ impl App {
         let trimmed = value.trim();
         let result: Result<()> = (|| {
             match key {
-                ConfigKey::ProfileName => {
-                    let from = self.settings.default_profile.clone();
-                    self.active_profile_mut()?;
-                    self.settings.rename_profile(&from, trimmed)?;
-                }
                 ConfigKey::ContextWindow => {
                     let tokens = parse_optional_tokens(trimmed)?;
-                    self.active_profile_mut()?.context_window = tokens;
+                    let model_ref = self.active_model_ref()?;
+                    self.settings.update_model_settings(&model_ref, |m| m.context_window = tokens);
                 }
                 ConfigKey::MaxOutput => {
                     let tokens = parse_optional_tokens(trimmed)?;
-                    self.active_profile_mut()?.max_output_tokens = tokens;
+                    let model_ref = self.active_model_ref()?;
+                    self.settings.update_model_settings(&model_ref, |m| m.max_output_tokens = tokens);
                 }
                 ConfigKey::Upstreams => {
-                    self.active_profile_mut()?.upstreams = crate::config::Routing::parse_order(trimmed)
+                    let model_ref = self.active_model_ref()?;
+                    let order = crate::config::Routing::parse_order(trimmed);
+                    self.settings.update_model_settings(&model_ref, |m| m.upstreams = order);
                 }
                 ConfigKey::ProviderName => self.edited_provider_mut()?.1.name = trimmed.to_owned(),
                 ConfigKey::ProviderUrl => {
@@ -1030,20 +1085,24 @@ impl App {
             return;
         };
         self.refresh_catalog(&id, true);
-        if self.settings.profiles_on(&id).is_empty() {
+        if self.settings.active_provider() != Some(id.as_str()) {
             self.open_provider_models(&id);
         }
     }
 
     pub(super) fn config_value(&self, key: ConfigKey) -> String {
-        let profile = self.settings.active_profile().filter(|_| self.follows_profile);
+        let model_ref = self.active_model_ref().ok();
+        let overrides = model_ref
+            .as_deref()
+            .map(|r| self.settings.model_settings(r))
+            .unwrap_or_default();
         let provider_id = self.edited_provider_id();
         let provider = provider_id.as_ref().and_then(|id| self.settings.providers.get(id));
         let unset = |value: Option<String>, fallback: &str| {
             value.filter(|value| !value.is_empty()).unwrap_or_else(|| fallback.to_owned())
         };
         let role = |id: &str| -> String {
-            match profile.and_then(|profile| profile.resolve_role(id)) {
+            match self.settings.resolve_role(id) {
                 Some(resolved) if resolved.inherited => format!("{} (inherited)", resolved.model),
                 Some(resolved) => {
                     let known = crate::providers::split_ref(&resolved.model)
@@ -1053,22 +1112,25 @@ impl App {
                 None => "—".to_owned(),
             }
         };
+        let expanded = self.config_panel.as_ref().is_some_and(|panel| panel.show_advanced);
         match key {
-            ConfigKey::Profile => {
-                if profile.is_some() {
-                    self.settings.default_profile.clone()
+            ConfigKey::Model => model_ref.unwrap_or_else(|| self.config.model_ref()),
+            ConfigKey::Effort => self
+                .config
+                .reasoning_effort
+                .map_or("auto".to_owned(), |effort| effort.label().to_owned()),
+            ConfigKey::ModelAdvanced => {
+                if expanded {
+                    "▾ hide".to_owned()
                 } else {
-                    format!("command line · {}", self.config.model_ref())
+                    let summary = overrides.summary();
+                    if summary.is_empty() { "▸ show".to_owned() } else { format!("▸ {summary}") }
                 }
             }
-            ConfigKey::ProfileName => self.settings.default_profile.clone(),
-            ConfigKey::Model => profile.map(|profile| profile.model.clone()).unwrap_or_else(|| self.config.model_ref()),
-            ConfigKey::Effort => profile
-                .and_then(|profile| profile.reasoning_effort)
-                .map_or("auto".to_owned(), |effort| effort.label().to_owned()),
-            // The override when set; otherwise what auto-resolution landed on
-            // and where it came from, so "auto" is never a mystery value.
-            ConfigKey::ContextWindow => match profile.and_then(|profile| profile.context_window) {
+            ConfigKey::ProviderAdvanced => {
+                if expanded { "▾ hide".to_owned() } else { "▸ show (protocol, headers, body, extra models)".to_owned() }
+            }
+            ConfigKey::ContextWindow => match overrides.context_window {
                 Some(tokens) => ui::format_count(tokens as u64),
                 None => format!(
                     "auto — {} ({})",
@@ -1076,7 +1138,7 @@ impl App {
                     limit_source_label(self.config.model_limits.source),
                 ),
             },
-            ConfigKey::MaxOutput => match profile.and_then(|profile| profile.max_output_tokens) {
+            ConfigKey::MaxOutput => match overrides.max_output_tokens {
                 Some(tokens) => ui::format_count(tokens as u64),
                 None => match self.config.model_limits.configured_output_tokens {
                     Some(tokens) => format!(
@@ -1087,16 +1149,19 @@ impl App {
                     None => "auto — server default".to_owned(),
                 },
             },
-            ConfigKey::ToolFormat => unset(profile.and_then(|profile| profile.tool_format.clone()), "auto"),
+            ConfigKey::ToolFormat => unset(overrides.tool_format, "auto"),
             ConfigKey::AuxModel => role("aux"),
             ConfigKey::ReviewModel => role("review"),
             ConfigKey::SubagentModel => role("subagent"),
             ConfigKey::CompactionModel => role("compaction"),
             ConfigKey::Upstreams => {
-                let pinned = profile.map(|profile| profile.upstreams.clone()).unwrap_or_default();
-                if pinned.is_empty() { "any (OpenRouter chooses)".to_owned() } else { pinned.join(", ") }
+                if overrides.upstreams.is_empty() {
+                    "any (OpenRouter chooses)".to_owned()
+                } else {
+                    overrides.upstreams.join(", ")
+                }
             }
-            ConfigKey::Fallbacks => on_off(profile.is_none_or(|profile| profile.allow_fallbacks)),
+            ConfigKey::Fallbacks => on_off(overrides.allow_fallbacks),
             ConfigKey::ProviderName => provider
                 .map(|provider| provider.display_name(provider_id.as_deref().unwrap_or_default()).to_owned())
                 .unwrap_or_default(),
@@ -1164,8 +1229,7 @@ impl App {
                 if self.config_panel.as_ref().is_some_and(|panel| panel.confirm_remove) {
                     "enter again to remove".to_owned()
                 } else {
-                    let count = provider_id.as_ref().map_or(0, |id| self.settings.profiles_on(id).len());
-                    format!("with {}", console_count(count, "profile"))
+                    "press enter to remove".to_owned()
                 }
             }
             ConfigKey::Mode => {
@@ -1266,13 +1330,12 @@ impl App {
             Some(crate::model_hub::Catalog::Ready(cards)) => format!(" · {} models", cards.len()),
             _ => String::new(),
         };
-        let profiles = self.settings.profiles_on(id).len();
+        let active = if self.settings.active_provider() == Some(id) { " · active" } else { "" };
         format!(
-            "{}  {}  key: {}{models} · {}",
+            "{}  {}  key: {}{models}{active}",
             provider.display_name(id),
             provider.base_url,
             provider.key_status(id, &self.credentials).label(),
-            console_count(profiles, "profile"),
         )
     }
 
@@ -1366,11 +1429,6 @@ impl App {
             self.status = format!("{id} added — pick a model to run");
         }
     }
-}
-
-/// `n thing` / `n things`.
-fn console_count(count: usize, singular: &str) -> String {
-    crate::console::count(count, singular)
 }
 
 /// What extension discovery reads from the settings (see

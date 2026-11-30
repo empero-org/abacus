@@ -11,7 +11,7 @@
 //! erroring, so a profile that assigns nothing runs everything on its own
 //! model, and assigning one is always additive.
 
-use crate::config::Profile;
+use crate::config::Settings;
 
 /// One named job, and what it falls back to when unassigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,8 +80,8 @@ pub struct Resolved {
     pub inherited: bool,
 }
 
-impl Profile {
-    /// The `provider/model` assigned to `id` on this profile, if any.
+impl Settings {
+    /// The `provider/model` assigned to `id`, if any.
     pub fn role_model(&self, id: &str) -> Option<&str> {
         let value = match id {
             "default" => Some(self.model.as_str()),
@@ -93,11 +93,11 @@ impl Profile {
     /// Assign a model to `id`, or clear it back to its fallback with `None`.
     ///
     /// Clearing `default` is meaningless — it is the root of every fallback
-    /// chain — so it is ignored rather than emptying the profile's model.
+    /// chain — so it is ignored rather than emptying the active model.
     pub fn set_role_model(&mut self, id: &str, model: Option<String>) {
         let model = model.map(|model| model.trim().to_owned()).filter(|model| !model.is_empty());
         match (id, model) {
-            ("default", Some(model)) => self.model = model,
+            ("default", Some(model)) => self.select_model(&model),
             ("default", None) => {}
             (id, Some(model)) => {
                 self.roles.insert(id.to_owned(), model);
@@ -109,7 +109,7 @@ impl Profile {
     }
 
     /// Resolve a role to the model that will actually serve it, following the
-    /// fallback chain. `None` only when the profile has no model at all.
+    /// fallback chain. `None` only when no active model is configured.
     pub fn resolve_role(&self, id: &str) -> Option<Resolved> {
         let mut current = role(id)?;
         let mut inherited = false;
@@ -127,8 +127,8 @@ impl Profile {
 mod tests {
     use super::*;
 
-    fn profile() -> Profile {
-        Profile::for_model("kojo/kojo")
+    fn profile() -> Settings {
+        Settings { model: "kojo/kojo".to_owned(), ..Settings::default() }
     }
 
     #[test]

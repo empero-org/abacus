@@ -198,6 +198,39 @@ struct SessionHeader {
     forked_from: Option<Uuid>,
 }
 
+/// Metadata extracted from a session file and cached in `<workspace-shard>/.index`
+/// keyed by filename + `(mtime, size)` so listing hundreds of multi-megabyte
+/// sessions only parses files that actually changed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedHeader {
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    size: u64,
+    version: u32,
+    id: Uuid,
+    workspace: PathBuf,
+    title: String,
+    model: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    message_len: usize,
+    #[serde(default)]
+    tokens_used: u64,
+    #[serde(default)]
+    active_secs: u64,
+    #[serde(default)]
+    forked_from: Option<Uuid>,
+}
+
+const HEADER_INDEX_FILE: &str = ".index";
+const HEADER_INDEX_VERSION: u32 = 1;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HeaderIndex {
+    version: u32,
+    entries: std::collections::HashMap<String, CachedHeader>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionSummary {
     pub id: Uuid,
@@ -261,6 +294,13 @@ impl SessionStore {
     }
 
     pub fn load(&self, id_or_prefix: &str) -> Result<Session> {
+        // Fast path: an exact UUID opens its file directly without scanning
+        // every other session in the workspace.
+        if let Ok(id) = Uuid::parse_str(id_or_prefix.trim())
+            && self.path(id).exists()
+        {
+            return self.load_exact(id);
+        }
         let summaries = self.list()?;
         let matches =
             summaries.iter().filter(|session| session.id.to_string().starts_with(id_or_prefix)).collect::<Vec<_>>();
@@ -284,13 +324,8 @@ impl SessionStore {
         Ok(summaries(self.headers()?))
     }
 
-    /// Read every session in this workspace as a header only.
-    ///
-    /// Listing used to deserialize each file in full — every message of every
-    /// past session — to show a title and a count. A long-lived workspace makes
-    /// that megabytes of `Value` trees built and dropped each time `/sessions`
-    /// or `/usage` opens. The messages are counted but never materialised.
-    fn headers(&self) -> Result<Vec<(SessionHeader, u64)>> {
+    /// Read every session in this workspace as cached header metadata.
+    fn headers(&self) -> Result<Vec<CachedHeader>> {
         read_headers(&self.directory, Some(&self.workspace))
     }
 
@@ -301,18 +336,15 @@ impl SessionStore {
         let mut usage = self
             .headers()?
             .into_iter()
-            .map(|(header, size)| {
-                let tokens_estimated = header.tokens_used == 0 && header.messages.len() > 1;
-                // Legacy sessions predate persisted totals. The file's size
-                // stands in for the transcript's size, which is what the old
-                // estimate measured anyway — without re-encoding it to find out.
-                let tokens_used = if tokens_estimated { size / 4 } else { header.tokens_used };
+            .map(|header| {
+                let tokens_estimated = header.tokens_used == 0 && header.message_len > 1;
+                let tokens_used = if tokens_estimated { header.size / 4 } else { header.tokens_used };
                 SessionUsage {
                     id: header.id,
                     model: header.model,
                     created_at: header.created_at,
                     updated_at: header.updated_at,
-                    message_count: header.messages.len().saturating_sub(1),
+                    message_count: header.message_len.saturating_sub(1),
                     tokens_used,
                     tokens_estimated,
                     active_secs: header.active_secs,
@@ -375,27 +407,27 @@ pub fn list_all(paths: &AbacusPaths) -> Result<Vec<WorkspaceSessions>> {
         let Ok(headers) = read_headers(&entry.path(), None) else {
             continue;
         };
-        let Some(workspace) = headers.first().map(|(header, _)| header.workspace.clone()) else {
+        let Some(workspace) = headers.first().map(|header| header.workspace.clone()) else {
             continue;
         };
         // The directory is keyed by workspace, so its sessions share one; a
         // stray file from elsewhere is left to that workspace's own listing.
-        let headers = headers.into_iter().filter(|(header, _)| header.workspace == workspace).collect();
+        let headers = headers.into_iter().filter(|header| header.workspace == workspace).collect();
         workspaces.push(WorkspaceSessions { workspace, sessions: summaries(headers) });
     }
     workspaces.sort_by_key(|entry| std::cmp::Reverse(entry.sessions.first().map(|session| session.updated_at)));
     Ok(workspaces)
 }
 
-fn summaries(headers: Vec<(SessionHeader, u64)>) -> Vec<SessionSummary> {
+fn summaries(headers: Vec<CachedHeader>) -> Vec<SessionSummary> {
     let mut sessions = headers
         .into_iter()
-        .map(|(header, _)| SessionSummary {
+        .map(|header| SessionSummary {
             id: header.id,
             title: header.title,
             model: header.model,
             updated_at: header.updated_at,
-            message_count: header.messages.len().saturating_sub(1),
+            message_count: header.message_len.saturating_sub(1),
             forked_from: header.forked_from,
         })
         .collect::<Vec<_>>();
@@ -403,29 +435,88 @@ fn summaries(headers: Vec<(SessionHeader, u64)>) -> Vec<SessionSummary> {
     sessions
 }
 
-/// Session headers in one workspace directory; `workspace`, when given, skips
-/// files that belong to another (a hash collision, or a moved file).
-fn read_headers(directory: &Path, workspace: Option<&Path>) -> Result<Vec<(SessionHeader, u64)>> {
+/// Session headers in one workspace directory, backed by an `(mtime, size)`
+/// cache in `<directory>/.index` (non-`.json` so sync/SFT walkers ignore it).
+/// `workspace`, when given, skips files belonging to another workspace.
+fn read_headers(directory: &Path, workspace: Option<&Path>) -> Result<Vec<CachedHeader>> {
     if !directory.exists() {
         return Ok(Vec::new());
     }
+    let index_path = directory.join(HEADER_INDEX_FILE);
+    let cached: std::collections::HashMap<String, CachedHeader> = fs::read(&index_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<HeaderIndex>(&bytes).ok())
+        .filter(|index| index.version == HEADER_INDEX_VERSION)
+        .map(|index| index.entries)
+        .unwrap_or_default();
+
+    let mut next_index = std::collections::HashMap::with_capacity(cached.len());
     let mut headers = Vec::new();
+    let mut dirty = false;
+
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
-        if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-        let Ok(content) = fs::read(entry.path()) else {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
         };
-        let Ok(header) = serde_json::from_slice::<SessionHeader>(&content) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
+        let size = meta.len();
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+
+        let header = if let Some(hit) = cached.get(&file_name)
+            && hit.size == size
+            && hit.mtime_secs == mtime_secs
+            && hit.mtime_nanos == mtime_nanos
+        {
+            hit.clone()
+        } else {
+            let Ok(content) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_slice::<SessionHeader>(&content) else {
+                continue;
+            };
+            dirty = true;
+            CachedHeader {
+                mtime_secs,
+                mtime_nanos,
+                size,
+                version: parsed.version,
+                id: parsed.id,
+                workspace: parsed.workspace,
+                title: parsed.title,
+                model: parsed.model,
+                created_at: parsed.created_at,
+                updated_at: parsed.updated_at,
+                message_len: parsed.messages.len(),
+                tokens_used: parsed.tokens_used,
+                active_secs: parsed.active_secs,
+                forked_from: parsed.forked_from,
+            }
+        };
+
+        next_index.insert(file_name, header.clone());
         if workspace.is_some_and(|workspace| header.workspace != workspace) || header.version > SESSION_VERSION {
             continue;
         }
-        headers.push((header, size));
+        headers.push(header);
+    }
+
+    if dirty || next_index.len() != cached.len() {
+        let index = HeaderIndex { version: HEADER_INDEX_VERSION, entries: next_index };
+        if let Ok(bytes) = serde_json::to_vec(&index) {
+            let _ = atomic_write(&index_path, &bytes, false);
+        }
     }
     Ok(headers)
 }
@@ -833,5 +924,35 @@ mod tests {
         assert!(is_opening_note(note["content"].as_str().unwrap()));
         assert!(state.take_opening_note(workspace).is_none());
         assert_eq!(Opened::of(None), Opened::New);
+    }
+
+    #[test]
+    fn header_index_caches_listings_and_exact_uuid_load_bypasses_scan() {
+        let dir = tempdir().unwrap();
+        let paths = AbacusPaths::under(dir.path().join("home"));
+        let workspace = dir.path().join("project");
+        fs::create_dir(&workspace).unwrap();
+        let store = SessionStore::new(&paths, workspace);
+
+        let mut session = store
+            .create("test/m".into(), "test/m".into(), vec![json!({"role":"system","content":"sys"})])
+            .unwrap();
+        let first = store.list().unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(store.directory.join(HEADER_INDEX_FILE).exists(), "index file written on first list");
+
+        // Second list hits cache and returns identical summary.
+        let second = store.list().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, session.id);
+
+        // Updating the session changes size/mtime and invalidates its entry.
+        store.rename(&mut session, "Updated title").unwrap();
+        let third = store.list().unwrap();
+        assert_eq!(third[0].title, "Updated title");
+
+        // Exact UUID load opens the session directly.
+        let loaded = store.load(&session.id.to_string()).unwrap();
+        assert_eq!(loaded.title, "Updated title");
     }
 }

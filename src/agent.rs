@@ -452,7 +452,12 @@ pub(crate) fn turn_tool_specs(options: &TurnOptions) -> Vec<Value> {
     specs.push(crate::web::fetch_tool_spec());
     if options.chat {
         specs.extend(crate::memories::MemoryStore::tool_specs());
-        specs.extend(crate::handles::HandleStore::tool_specs());
+        // Deferred loading: handle_* tools are only loaded once a payload has
+        // been bound to the handle store, keeping Turn-1 prompts lean without
+        // removing any capability.
+        if !options.handles.is_empty() {
+            specs.extend(crate::handles::HandleStore::tool_specs());
+        }
         specs.push(crate::tools::python_tool_spec());
         specs.retain(|spec| spec["function"]["name"].as_str().is_some_and(chat_allows));
         return specs;
@@ -463,7 +468,9 @@ pub(crate) fn turn_tool_specs(options: &TurnOptions) -> Vec<Value> {
         specs.extend(crate::timers::Timers::tool_specs());
     }
     specs.extend(crate::memories::MemoryStore::tool_specs());
-    specs.extend(crate::handles::HandleStore::tool_specs());
+    if !options.handles.is_empty() {
+        specs.extend(crate::handles::HandleStore::tool_specs());
+    }
     if options.allow_subagents {
         specs.push(SubagentRuntime::tool_spec());
         specs.push(SubagentRuntime::message_tool_spec(false));
@@ -538,8 +545,9 @@ async fn run_turn_inner(
     let summariser = provider.for_role(options.summariser.as_ref());
     let delegate = provider.for_role(options.subagent.as_ref());
     // AUTO's reviewer gates what the agent may do; it follows the auxiliary
-    // model unless a profile puts a stronger one on the job.
-    let reviewer = provider.for_role(options.review.as_ref().or(options.aux.as_ref()));
+    // model unless a role puts a dedicated one on the job, and runs with
+    // minimal reasoning effort + a tight token cap so approvals stay snappy.
+    let reviewer = provider.for_role(options.review.as_ref().or(options.aux.as_ref())).for_review();
 
     // Paths outside the workspace that the safety layer has cleared for
     // reading. The executor consults it; the loop below fills it in.
@@ -550,9 +558,10 @@ async fn run_turn_inner(
         .with_shell(options.shell)
         .with_outside_reads(outside_reads.clone())
         .with_journal(options.journal.clone());
-    let specs = turn_tool_specs(&options);
+    let mut specs = turn_tool_specs(&options);
     let subagents = SubagentRuntime::for_turn(delegate, &options);
     let mut repeated_calls: HashMap<String, usize> = HashMap::new();
+    let mut ledger = VerificationLedger::new(&options.workspace);
     // Safety verdicts are cached for the whole session, not the turn: models
     // re-run the same commands constantly, and paying for the same judgement
     // every turn would make every turn slower.
@@ -792,7 +801,27 @@ async fn run_turn_inner(
             let refused = refusal.is_some();
             let mut output = match refusal {
                 Some(refusal) => refusal,
-                None => run_tool(&call, &options, &tools, &subagents, &aux).await,
+                None => {
+                    if let Some(dedup) = ledger.check(&call) {
+                        dedup
+                    } else if call.name == "bash" || call.name == "run_python" {
+                        let before = workspace_fingerprint(&options.workspace);
+                        let result = run_tool(&call, &options, &tools, &subagents, &aux).await;
+                        let changed = ledger.reconcile_after_shell(&options.workspace, before);
+                        if !changed {
+                            ledger.record(&call, &result);
+                        }
+                        result
+                    } else {
+                        let result = run_tool(&call, &options, &tools, &subagents, &aux).await;
+                        if is_read_only(&call) {
+                            ledger.record(&call, &result);
+                        } else {
+                            ledger.invalidate(&options.workspace);
+                        }
+                        result
+                    }
+                }
             };
 
             // Bind an oversized result instead of spending the window on it:
@@ -800,9 +829,15 @@ async fn run_turn_inner(
             // Handle tools are exempt: binding a slice of $h1 to $h2 would give
             // the model a handle to a handle and no way back.
             if output.chars().count() >= crate::handles::BIND_THRESHOLD_CHARS && !call.name.starts_with("handle_") {
+                let was_empty = options.handles.is_empty();
                 let arguments: String = call.arguments.chars().take(120).collect();
                 let source = format!("{}: {arguments}", call.name);
                 output = options.handles.bind(&source, output).summary();
+                if was_empty {
+                    // Deferred loading: expose handle_* schemas as soon as the
+                    // first payload is bound.
+                    specs = turn_tool_specs(&options);
+                }
             }
             finish_tool(&call, output, refused, &mut messages, &events);
         }
@@ -1685,6 +1720,137 @@ pub fn tool_result_refused(output: &str) -> bool {
     head.starts_with("Blocked") || head.starts_with("User rejected")
 }
 
+/// Lightweight workspace fingerprint: hashes relative paths, byte lengths, and
+/// mtimes across the workspace (skipping `.git`, `target`, `node_modules`, and
+/// bounded to 4,000 entries so it stays sub-millisecond). Used by
+/// [`VerificationLedger`] to tell whether a shell call actually modified files.
+pub(crate) fn workspace_fingerprint(root: &Path) -> u64 {
+    const MAX_ENTRIES: usize = 4_000;
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !matches!(name.as_ref(), ".git" | "target" | "node_modules" | "__pycache__" | ".venv" | "dist" | "build")
+        })
+        .build();
+
+    let mut count = 0usize;
+    for entry in walker.flatten() {
+        if count >= MAX_ENTRIES {
+            break;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        count += 1;
+        let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        mix(rel.to_string_lossy().as_bytes());
+        mix(&meta.len().to_le_bytes());
+        if let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            mix(&dur.as_secs().to_le_bytes());
+            mix(&dur.subsec_nanos().to_le_bytes());
+        }
+    }
+    hash
+}
+
+/// Workspace-aware dedup ledger for read-only inspections and verification
+/// checks. Read-only shell calls preserve the ledger when `workspace_fingerprint`
+/// is unchanged; mutating edits or shell commands that alter files wipe it.
+pub(crate) struct VerificationLedger {
+    fingerprint: u64,
+    verified: std::collections::HashSet<String>,
+}
+
+impl VerificationLedger {
+    pub(crate) fn new(workspace: &Path) -> Self {
+        Self { fingerprint: workspace_fingerprint(workspace), verified: std::collections::HashSet::new() }
+    }
+
+    fn key(call: &ToolCall) -> String {
+        if call.name == "bash"
+            && let Ok(val) = serde_json::from_str::<Value>(&call.arguments)
+            && let Some(cmd) = val["command"].as_str()
+        {
+            let normalized: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            return format!("bash\0{normalized}");
+        }
+        format!("{}\0{}", call.name, call.arguments)
+    }
+
+    fn is_eligible(call: &ToolCall) -> bool {
+        if matches!(
+            call.name.as_str(),
+            "read_file" | "glob" | "grep" | "git_status" | "git_diff" | "git_log"
+        ) {
+            return true;
+        }
+        if call.name == "bash"
+            && let Some(cmd) = argument(call, "command")
+        {
+            return crate::safety::command_verdict(&cmd) == crate::safety::Verdict::Allow;
+        }
+        false
+    }
+
+    pub(crate) fn check(&self, call: &ToolCall) -> Option<String> {
+        if Self::is_eligible(call) && self.verified.contains(&Self::key(call)) {
+            Some(
+                "Already verified at the current workspace state (no files changed since the previous identical check above). Do not re-run unless you modify files first."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record(&mut self, call: &ToolCall, output: &str) {
+        if !Self::is_eligible(call) {
+            return;
+        }
+        let head = output.trim_start();
+        if head.starts_with("Tool error:") || head.starts_with("Blocked") || head.starts_with("User rejected") {
+            return;
+        }
+        self.verified.insert(Self::key(call));
+    }
+
+    pub(crate) fn invalidate(&mut self, workspace: &Path) {
+        self.verified.clear();
+        self.fingerprint = workspace_fingerprint(workspace);
+    }
+
+    /// Compare workspace fingerprint before and after a shell call. If no
+    /// files changed, keep the ledger intact; otherwise wipe it and return true.
+    pub(crate) fn reconcile_after_shell(&mut self, workspace: &Path, before: u64) -> bool {
+        let after = workspace_fingerprint(workspace);
+        if after != before {
+            self.verified.clear();
+            self.fingerprint = after;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn system_prompt(workspace: &Path) -> String {
     let mut prompt = format!(
         "You are Abacus, a focused coding agent working in {}.\n\
@@ -1692,7 +1858,7 @@ fn system_prompt(workspace: &Path) -> String {
          Use grep and glob to locate relevant code efficiently.\n\
          All tool paths must be relative to the workspace. Prefer apply_patch for precise multi-file changes, edit_file for small exact replacements, and write_file for new or fully rewritten files.\n\
          For a larger change, read the code it touches and settle the plan before editing. Make the smallest focused change that satisfies the request, matching the conventions of the surrounding code; do not add unrequested features, refactors, or dependencies.\n\
-         After changes, inspect git_diff and run the narrowest useful checks. Never claim a check passed unless you ran it.\n\
+         After changes, inspect git_diff and run the narrowest useful checks (for config or text edits with no test suite, a single read-back is enough — do not loop on extra shell checks). Never claim a check passed unless you ran it.\n\
          To wait for something slow — a build, a deploy, CI, a long run — do not sleep in bash: a sleep blocks the turn, and the user cannot get a word in until it ends. When you have the timer tool, set a timer instead and end your turn; its note wakes you when it fires, and in between the user is free to talk to you.\n\
          Avoid destructive commands, credential access, network publishing, commits, and pushes unless the user explicitly asks.\n\
          A command for the user to run themselves goes in its own fenced code block tagged with its shell (```bash, or ```powershell on Windows), one command per block, with no `$` prompt or output in it: the desktop app offers to run such a block.\n\
@@ -2381,5 +2547,44 @@ mod tests {
         for name in ["edit_file", "write_file", "apply_patch", "delete_file", "move_file", "bash", "git_commit"] {
             assert!(!is_read_only(&call(name)), "{name} must not be treated as read-only");
         }
+    }
+
+    #[test]
+    fn verification_ledger_preserves_across_read_only_shell_and_invalidates_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "hello").unwrap();
+
+        let mut ledger = VerificationLedger::new(dir.path());
+        let read_call = ToolCall {
+            id: "1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+        };
+        assert!(ledger.check(&read_call).is_none());
+        ledger.record(&read_call, "hello");
+        assert!(ledger.check(&read_call).is_some(), "identical read at same workspace state is deduplicated");
+
+        let before = workspace_fingerprint(dir.path());
+        assert!(!ledger.reconcile_after_shell(dir.path(), before));
+        assert!(ledger.check(&read_call).is_some(), "read-only shell must not wipe the ledger");
+
+        fs::write(&file, "hello world!").unwrap();
+        assert!(ledger.reconcile_after_shell(dir.path(), before));
+        assert!(ledger.check(&read_call).is_none(), "workspace change clears the ledger");
+    }
+
+    #[test]
+    fn handle_tools_load_deferred_after_first_bind() {
+        let options = test_turn_options(InjectionQueue::default());
+        let names = |opts: &TurnOptions| -> Vec<String> {
+            turn_tool_specs(opts)
+                .iter()
+                .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned))
+                .collect()
+        };
+        assert!(!names(&options).iter().any(|n| n.starts_with("handle_")), "omitted before any payload is bound");
+        options.handles.bind("test", "big output".to_owned());
+        assert!(names(&options).iter().any(|n| n == "handle_info"), "loaded immediately after bind()");
     }
 }

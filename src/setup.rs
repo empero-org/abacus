@@ -79,10 +79,7 @@ pub async fn run(paths: &AbacusPaths) -> Result<()> {
     console::banner(i18n::t(Key::SetupBannerSubtitle));
     if settings.is_configured() {
         console::blank();
-        console::field(i18n::t(Key::SetupFieldProfile), &settings.default_profile);
-        if let Some(profile) = settings.active_profile() {
-            console::field(i18n::t(Key::DoctorFieldModel), &profile.model);
-        }
+        console::field(i18n::t(Key::DoctorFieldModel), &settings.model);
         console::blank();
         if !console::confirm(i18n::t(Key::SetupAlreadyConfigured), false)? {
             println!("  {}", console::dim(i18n::t(Key::SetupNothingChanged)));
@@ -173,11 +170,7 @@ pub async fn run(paths: &AbacusPaths) -> Result<()> {
 
     settings.providers.insert(id.clone(), provider);
     let reference = providers::join_ref(&id, &model);
-    let profile = match settings.profile_for(&reference) {
-        Some(existing) => existing.to_owned(),
-        None => settings.add_profile(&reference),
-    };
-    settings.default_profile = profile.clone();
+    settings.select_model(&reference);
     settings.save(paths)?;
     if stored_key {
         credentials.save(paths)?;
@@ -189,7 +182,7 @@ pub async fn run(paths: &AbacusPaths) -> Result<()> {
     println!("  {}", console::dim(&console::marks().rule.repeat(console::WIDTH)));
     println!("  {} {}", console::ok(console::marks().pass), console::bold(i18n::t(Key::SetupReady)));
     console::blank();
-    console::field(i18n::t(Key::SetupFieldProfile), &profile);
+    console::field(i18n::t(Key::DoctorFieldModel), &reference);
     console::field(i18n::t(Key::SetupFieldEndpoint), &provider.base_url);
     console::field(i18n::t(Key::SetupFieldAuth), &provider.key_status(&id, &credentials).label());
     console::field(i18n::t(Key::SetupFieldSettings), &paths.config_file.display().to_string());

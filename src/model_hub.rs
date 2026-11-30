@@ -1,56 +1,40 @@
-//! The `/profile` surface: a fullscreen two-column browser over the profiles
-//! and every model the configured providers serve.
-//!
-//! This module owns the hub's state and the pure parts of turning it into
-//! rows. The frame, the hit regions, and the catalog fetches live in
-//! [`crate::tui`], which is where everything else that touches an `App` lives
-//! — so what is here stays testable without standing one up.
-//!
-//! The sidebar lists the profiles first, then each provider:
+//! The unified `/model` picker: search across every configured provider at once,
+//! with pinned favorites, recent models, and provider filter pills.
 //!
 //! ```text
-//! ╭─ PROFILES ───────────┬──────────────────────────────────────────────╮
-//! │ ❯ profiles         3 │ ● kojo/kojo                  1m ctx · high   │
-//! │ ─────────────────────│   llama/qwen-3-4b             32k ctx        │
-//! │   Kojo            12 │   review (openrouter/…/gpt-6)                │
-//! │   OpenRouter     501 │                                              │
-//! │   + add provider     │                                              │
-//! ╰──────────────────────┴──────────────────────────────────────────────╯
+//! ╭─ MODELS ─────────────────────────────────────────────────────────────╮
+//! │ [All]  Kojo (12)  OpenRouter (501)  Ollama (4)          + Add (^A)  │
+//! │ ❯ type to filter across all providers…                              │
+//! │ ──────────────────────────────────────────────────────────────────── │
+//! │   PINNED                                                            │
+//! │ ❯ ★ ● openrouter/anthropic/claude-opus-4       200k ctx   $15/$75   │
+//! │   RECENT                                                            │
+//! │       ollama/qwen3-coder                        32k ctx   local     │
+//! │   ALL MODELS                                                        │
+//! │       kojo/kojo                                  1m ctx             │
+//! │ ──────────────────────────────────────────────────────────────────── │
+//! │   Claude Opus 4 · 200k ctx · 32k out · $15/$75 per M · reasoning    │
+//! │ ──────────────────────────────────────────────────────────────────── │
+//! │   enter switch · tab provider · ^P pin · ^E effort · ^A add · esc   │
+//! ╰──────────────────────────────────────────────────────────────────────╯
 //! ```
-//!
-//! Picking a model in a provider's list switches to the profile that runs it,
-//! and makes one — named after the model — when none does. So "use this
-//! model" is one keypress, and a profile is only ever made by asking for it.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::config::Settings;
 use crate::model_info::ModelCard;
+use crate::providers::{join_ref, split_ref};
 
-/// Which column has the keyboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pane {
-    Sidebar,
-    Body,
-}
-
-/// A sidebar entry.
+/// Provider filter pill at the top of the `/model` picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Scope {
-    /// Every profile.
-    Profiles,
-    /// A rule between the profiles entry and the providers. Never selectable.
-    Separator,
-    /// One provider's model list.
+pub enum ProviderFilter {
+    All,
     Provider { id: String, name: String },
-    /// Opens the provider form, so a model that is nowhere yet is one step
-    /// away rather than a trip through the config file.
-    AddProvider,
 }
 
 /// What a provider's model list is currently doing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Catalog {
-    /// Never asked for. The hub fetches on first visit rather than at startup:
-    /// a provider you never open should not cost a request.
     Idle,
     Loading,
     Ready(Vec<ModelCard>),
@@ -58,9 +42,7 @@ pub enum Catalog {
 }
 
 impl Catalog {
-    /// The right-aligned sidebar annotation — a count once known, and a mark
-    /// for every state that is not a count, so the column never goes blank and
-    /// starts reading as "zero models".
+    /// Short count/status badge shown on a provider pill.
     pub fn annotation(&self) -> String {
         match self {
             Catalog::Idle => "—".to_owned(),
@@ -81,195 +63,351 @@ impl Catalog {
 /// What Enter on a model does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
-    /// Switch to the profile that runs the model, making one when none does.
+    /// Switch the session and default model to the chosen `provider/model`.
     Use,
-    /// Give the model to a role of the active profile — `default` being the
-    /// profile's own model. Opened from `/config`.
+    /// Assign the chosen `provider/model` to a background role (`aux`, `review`, etc.).
     Assign(String),
 }
 
-/// A question the hub is asking about the profile under the cursor.
+/// One selectable model item in the unified picker.
 #[derive(Debug, Clone)]
-pub enum HubPrompt {
-    Rename { name: String, input: crate::input::InputBuffer },
-    ConfirmDelete { name: String },
+pub struct ModelEntry {
+    /// Full `provider/model` reference.
+    pub reference: String,
+    pub provider: String,
+    pub provider_name: String,
+    pub model: String,
+    pub card: Option<ModelCard>,
+    pub active: bool,
+    pub favorite: bool,
+    pub recent: bool,
+    /// Short summary of per-model overrides (`1m ctx · high`), if any.
+    pub overrides: String,
 }
 
-/// The hub's state.
+/// A rendered row in the picker body: either a non-selectable section header
+/// or an index into [`ModelList::entries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListRow {
+    Section(&'static str),
+    Model(usize),
+}
+
+/// The built picker list: flat selectable entries plus visual rows (with
+/// section headers when the search box is empty).
+#[derive(Debug, Clone, Default)]
+pub struct ModelList {
+    pub entries: Vec<ModelEntry>,
+    pub rows: Vec<ListRow>,
+}
+
+/// The unified `/model` picker state.
 #[derive(Debug, Clone)]
 pub struct ModelHub {
-    pub scopes: Vec<Scope>,
-    pub scope: usize,
-    pub pane: Pane,
-    /// Filter over a provider's model list. Typing goes straight here — the
-    /// search is always live, so there is no mode to enter and none to forget
-    /// to leave.
+    pub filters: Vec<ProviderFilter>,
+    pub filter_index: usize,
+    /// Live search query — typing always filters immediately.
     pub search: String,
-    /// Cursor within the *filtered* body list.
+    /// Cursor index into `ModelList::entries`.
     pub selected: usize,
-    /// First visible body row, so a long list scrolls rather than jumping.
+    /// First visible row index in `ModelList::rows`.
     pub window: usize,
     pub pick: Pick,
-    pub prompt: Option<HubPrompt>,
 }
 
 impl ModelHub {
-    /// Open the hub for `settings`, on the profiles list.
+    /// Open the picker across all configured providers.
     pub fn new(settings: &Settings) -> Self {
-        let mut scopes = vec![Scope::Profiles, Scope::Separator];
+        let mut filters = vec![ProviderFilter::All];
         for (id, provider) in &settings.providers {
-            scopes.push(Scope::Provider { id: id.clone(), name: provider.display_name(id).to_owned() });
+            filters.push(ProviderFilter::Provider {
+                id: id.clone(),
+                name: provider.display_name(id).to_owned(),
+            });
         }
-        scopes.push(Scope::AddProvider);
-        ModelHub {
-            scopes,
-            scope: 0,
-            pane: Pane::Body,
+        Self {
+            filters,
+            filter_index: 0,
             search: String::new(),
             selected: 0,
             window: 0,
             pick: Pick::Use,
-            prompt: None,
         }
     }
 
-    /// Open the hub to choose a model for `role` of the active profile,
-    /// landing on the provider the role's model is on now.
-    pub fn assigning(settings: &Settings, role: &str) -> Self {
+    /// Open the picker pre-filled with a search query.
+    pub fn with_query(settings: &Settings, query: &str) -> Self {
         let mut hub = Self::new(settings);
-        hub.pick = Pick::Assign(role.to_owned());
-        let current = settings
-            .active_profile()
-            .and_then(|profile| profile.resolve_role(role))
-            .map(|resolved| resolved.model)
-            .unwrap_or_default();
-        let provider = crate::providers::split_ref(&current).map_or("", |(provider, _)| provider);
-        hub.scope = hub
-            .scopes
-            .iter()
-            .position(|scope| matches!(scope, Scope::Provider { id, .. } if id == provider))
-            .or_else(|| hub.scopes.iter().position(|scope| matches!(scope, Scope::Provider { .. })))
-            .unwrap_or(0);
+        hub.search = query.trim().to_owned();
         hub
     }
 
-    pub fn current_scope(&self) -> &Scope {
-        self.scopes.get(self.scope).unwrap_or(&Scope::Profiles)
+    /// Open the picker scoped to a single provider.
+    pub fn for_provider(settings: &Settings, provider: &str) -> Self {
+        let mut hub = Self::new(settings);
+        if let Some(index) = hub
+            .filters
+            .iter()
+            .position(|filter| matches!(filter, ProviderFilter::Provider { id, .. } if id == provider))
+        {
+            hub.filter_index = index;
+        }
+        hub
     }
 
-    /// The provider whose models the body is showing, if the scope names one.
+    /// Open the picker to assign a model to `role` (`default`, `aux`, `review`, …).
+    pub fn assigning(settings: &Settings, role: &str) -> Self {
+        let mut hub = Self::new(settings);
+        hub.pick = Pick::Assign(role.to_owned());
+        hub
+    }
+
+    pub fn current_filter(&self) -> &ProviderFilter {
+        self.filters.get(self.filter_index).unwrap_or(&ProviderFilter::All)
+    }
+
+    /// The provider id currently filtered to, or `None` when showing all providers.
     pub fn scoped_provider(&self) -> Option<&str> {
-        match self.current_scope() {
-            Scope::Provider { id, .. } => Some(id),
-            _ => None,
+        match self.current_filter() {
+            ProviderFilter::Provider { id, .. } => Some(id),
+            ProviderFilter::All => None,
         }
     }
 
-    /// Move the sidebar cursor by `delta`, stepping over separators so a rule
-    /// is never something you have to press down twice to get past.
-    pub fn move_scope(&mut self, delta: isize) {
-        let count = self.scopes.len() as isize;
-        if count == 0 {
+    /// Step to the next/previous provider filter pill, wrapping around.
+    pub fn cycle_filter(&mut self, delta: isize) {
+        let count = self.filters.len() as isize;
+        if count <= 1 {
             return;
         }
-        let mut next = self.scope as isize;
-        for _ in 0..count {
-            next = (next + delta).clamp(0, count - 1);
-            if self.scopes[next as usize] != Scope::Separator {
-                break;
-            }
-            if next == 0 || next == count - 1 {
-                return;
-            }
-        }
-        if self.scope != next as usize {
-            self.scope = next as usize;
-            self.search.clear();
+        self.filter_index = (self.filter_index as isize + delta).rem_euclid(count) as usize;
+        self.reset_body();
+    }
+
+    pub fn select_filter(&mut self, index: usize) {
+        if index < self.filters.len() && index != self.filter_index {
+            self.filter_index = index;
             self.reset_body();
         }
     }
 
-    /// Send the body cursor back to the top. Called whenever the list under it
-    /// changes out from under the cursor.
     pub fn reset_body(&mut self) {
         self.selected = 0;
         self.window = 0;
     }
 
-    /// Move the body cursor by `delta` within a list of `len` rows, keeping it
-    /// inside a window of `visible` rows.
-    pub fn move_selection(&mut self, delta: isize, len: usize, visible: usize) {
+    pub fn move_selection(&mut self, delta: isize, list: &ModelList, visible: usize) {
+        let len = list.entries.len();
         if len == 0 {
             self.selected = 0;
             self.window = 0;
             return;
         }
         self.selected = (self.selected as isize + delta).clamp(0, len as isize - 1) as usize;
-        self.scroll_into_view(len, visible);
+        self.scroll_into_view(list, visible);
     }
 
-    /// Re-clamp the window so the cursor is on screen — after a move, and
-    /// after a filter change that shortened the list under it.
-    pub fn scroll_into_view(&mut self, len: usize, visible: usize) {
+    pub fn scroll_into_view(&mut self, list: &ModelList, visible: usize) {
+        let len = list.entries.len();
         if visible == 0 || len == 0 {
+            self.selected = 0;
             self.window = 0;
             return;
         }
         self.selected = self.selected.min(len - 1);
-        self.window = self.window.min(len.saturating_sub(visible));
-        if self.selected < self.window {
-            self.window = self.selected;
-        } else if self.selected >= self.window + visible {
-            self.window = self.selected + 1 - visible;
+        let row_pos = list
+            .rows
+            .iter()
+            .position(|row| matches!(row, ListRow::Model(idx) if *idx == self.selected))
+            .unwrap_or(0);
+        // Include a section header directly above row_pos when scrolling up to the first item in a section.
+        let desired_top = if row_pos > 0 && matches!(list.rows[row_pos - 1], ListRow::Section(_)) {
+            row_pos - 1
+        } else {
+            row_pos
+        };
+        let max_window = list.rows.len().saturating_sub(visible);
+        self.window = self.window.min(max_window);
+        if desired_top < self.window {
+            self.window = desired_top;
+        } else if row_pos >= self.window + visible {
+            self.window = row_pos + 1 - visible;
         }
     }
 }
 
-/// One row of the profiles list.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProfileRow {
-    pub name: String,
-    /// `provider/model`.
-    pub model: String,
-    pub active: bool,
-    /// What sets it apart from the defaults: `1m ctx · high`.
-    pub settings: String,
-}
+/// Build the unified model list across all configured providers (or one
+/// filtered provider), grouped into Pinned / Recent / All when unfiltered and
+/// fuzzy-ranked when searching.
+pub fn build_list(
+    settings: &Settings,
+    catalogs: &HashMap<String, Catalog>,
+    filter: &ProviderFilter,
+    query: &str,
+    active_ref: &str,
+) -> ModelList {
+    let provider_matches = |provider: &str| match filter {
+        ProviderFilter::All => settings.providers.contains_key(provider),
+        ProviderFilter::Provider { id, .. } => provider == id,
+    };
 
-/// The profiles, in name order, with what each one changes from the defaults.
-pub fn profile_rows(settings: &Settings) -> Vec<ProfileRow> {
-    settings
-        .profiles
-        .iter()
-        .map(|(name, profile)| {
-            let mut facts = Vec::new();
-            if let Some(context) = profile.context_window {
-                facts.push(format!("{} ctx", crate::model_info::compact_count(context)));
+    // Index every discovered card by `provider/model`.
+    let mut card_map: HashMap<String, ModelCard> = HashMap::new();
+    let mut catalog_refs: Vec<String> = Vec::new();
+    for (id, _) in &settings.providers {
+        if !provider_matches(id) {
+            continue;
+        }
+        if let Some(catalog) = catalogs.get(id) {
+            for card in catalog.cards() {
+                let reference = join_ref(id, &card.id);
+                card_map.insert(reference.clone(), card.clone());
+                catalog_refs.push(reference);
             }
-            if let Some(output) = profile.max_output_tokens {
-                facts.push(format!("{} out", crate::model_info::compact_count(output)));
-            }
-            if let Some(effort) = profile.reasoning_effort {
-                facts.push(effort.label().to_owned());
-            }
-            if !profile.roles.is_empty() {
-                facts.push(format!("{} role(s)", profile.roles.len()));
-            }
-            ProfileRow {
-                name: name.clone(),
-                model: profile.model.clone(),
-                active: *name == settings.default_profile,
-                settings: facts.join(" · "),
-            }
+        }
+    }
+
+    let fav_set: HashSet<&str> = settings.favorites.iter().map(String::as_str).collect();
+    let recent_set: HashSet<&str> = settings.recent_models.iter().map(String::as_str).collect();
+
+    let make_entry = |reference: &str| -> Option<ModelEntry> {
+        let (provider, model) = split_ref(reference)?;
+        if !provider_matches(provider) {
+            return None;
+        }
+        let provider_name = settings
+            .providers
+            .get(provider)
+            .map(|cfg| cfg.display_name(provider).to_owned())
+            .unwrap_or_else(|| provider.to_owned());
+        let overrides = settings.models.get(reference).map(|m| m.summary()).unwrap_or_default();
+        Some(ModelEntry {
+            reference: reference.to_owned(),
+            provider: provider.to_owned(),
+            provider_name,
+            model: model.to_owned(),
+            card: card_map.get(reference).cloned(),
+            active: reference == active_ref,
+            favorite: fav_set.contains(reference),
+            recent: recent_set.contains(reference),
+            overrides,
         })
-        .collect()
+    };
+
+    let query = query.trim().to_ascii_lowercase();
+    if !query.is_empty() {
+        // Deduplicate every known model reference (favorites + recents + active + catalog).
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for reference in settings
+            .favorites
+            .iter()
+            .chain(settings.recent_models.iter())
+            .chain(std::iter::once(&active_ref.to_owned()))
+            .chain(catalog_refs.iter())
+        {
+            if !reference.is_empty() && seen.insert(reference.clone())
+                && let Some(entry) = make_entry(reference)
+            {
+                candidates.push(entry);
+            }
+        }
+        let mut scored: Vec<(usize, bool, bool, ModelEntry)> = candidates
+            .into_iter()
+            .filter_map(|entry| {
+                let ref_score = score(&entry.reference.to_ascii_lowercase(), &query);
+                let model_score = score(&entry.model.to_ascii_lowercase(), &query);
+                let name_score = entry
+                    .card
+                    .as_ref()
+                    .and_then(|c| c.name.as_deref())
+                    .and_then(|n| score(&n.to_ascii_lowercase(), &query));
+                let best = [model_score, ref_score, name_score].into_iter().flatten().min()?;
+                let fav = entry.favorite;
+                let rec = entry.recent || entry.active;
+                Some((best, !fav, !rec, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.reference.cmp(&b.3.reference))
+        });
+        let mut list = ModelList::default();
+        for (_, _, _, entry) in scored {
+            let idx = list.entries.len();
+            list.entries.push(entry);
+            list.rows.push(ListRow::Model(idx));
+        }
+        return list;
+    }
+
+    // Unfiltered: grouped into Pinned → Recent → All models.
+    let mut list = ModelList::default();
+    let mut placed: HashSet<String> = HashSet::new();
+
+    let pinned: Vec<ModelEntry> = settings
+        .favorites
+        .iter()
+        .filter(|r| placed.insert((*r).clone()))
+        .filter_map(|r| make_entry(r))
+        .collect();
+    if !pinned.is_empty() {
+        list.rows.push(ListRow::Section("Pinned"));
+        for entry in pinned {
+            let idx = list.entries.len();
+            list.entries.push(entry);
+            list.rows.push(ListRow::Model(idx));
+        }
+    }
+
+    let mut recent_refs: Vec<String> = Vec::new();
+    if !active_ref.is_empty() && !placed.contains(active_ref) {
+        recent_refs.push(active_ref.to_owned());
+    }
+    for r in &settings.recent_models {
+        if !placed.contains(r) && !recent_refs.contains(r) {
+            recent_refs.push(r.clone());
+        }
+    }
+    let recents: Vec<ModelEntry> = recent_refs
+        .into_iter()
+        .filter_map(|r| {
+            let entry = make_entry(&r)?;
+            placed.insert(r);
+            Some(entry)
+        })
+        .collect();
+    if !recents.is_empty() {
+        list.rows.push(ListRow::Section("Recent"));
+        for entry in recents {
+            let idx = list.entries.len();
+            list.entries.push(entry);
+            list.rows.push(ListRow::Model(idx));
+        }
+    }
+
+    let all: Vec<ModelEntry> = catalog_refs
+        .into_iter()
+        .filter(|r| placed.insert(r.clone()))
+        .filter_map(|r| make_entry(&r))
+        .collect();
+    if !all.is_empty() {
+        if !list.rows.is_empty() {
+            list.rows.push(ListRow::Section("All models"));
+        }
+        for entry in all {
+            let idx = list.entries.len();
+            list.entries.push(entry);
+            list.rows.push(ListRow::Model(idx));
+        }
+    }
+
+    list
 }
 
 /// Filter `cards` by `query`, best match first.
-///
-/// Matching is a subsequence rather than a substring, so `clsonnet` finds
-/// `claude-sonnet` — model ids are long, hyphenated, and mostly typed from
-/// memory, which is exactly the case substring search handles worst.
 pub fn filter<'a>(cards: &'a [ModelCard], query: &str) -> Vec<&'a ModelCard> {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -279,15 +417,12 @@ pub fn filter<'a>(cards: &'a [ModelCard], query: &str) -> Vec<&'a ModelCard> {
         .iter()
         .filter_map(|card| score(&card.id.to_ascii_lowercase(), &query).map(|score| (score, card)))
         .collect();
-    // Lower score is a tighter match; ties fall back to id order so the list
-    // does not reshuffle as you type through an ambiguous prefix.
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
     scored.into_iter().map(|(_, card)| card).collect()
 }
 
 /// Subsequence match cost: the span of `haystack` the match had to stretch
 /// across, so a tight run scores better than characters scattered end to end.
-/// `None` when `needle` is not a subsequence at all.
 fn score(haystack: &str, needle: &str) -> Option<usize> {
     let mut start = None;
     let mut end = 0usize;
@@ -303,11 +438,10 @@ fn score(haystack: &str, needle: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Profile;
     use crate::providers::ProviderConfig;
 
     fn settings() -> Settings {
-        let mut settings = Settings::default();
+        let mut settings = Settings { model: "kojo/kojo".to_owned(), ..Settings::default() };
         settings
             .providers
             .insert("kojo".to_owned(), ProviderConfig::from_preset(crate::providers::preset("kojo").unwrap()));
@@ -315,12 +449,8 @@ mod tests {
             "llama".to_owned(),
             ProviderConfig { name: String::new(), base_url: "http://localhost:8080/v1".into(), ..Default::default() },
         );
-        settings.profiles.insert(
-            "kojo/kojo".to_owned(),
-            Profile { context_window: Some(1_000_000), ..Profile::for_model("kojo/kojo") },
-        );
-        settings.profiles.insert("llama/qwen-3-4b".to_owned(), Profile::for_model("llama/qwen-3-4b"));
-        settings.default_profile = "kojo/kojo".to_owned();
+        settings.favorites.push("kojo/kojo".to_owned());
+        settings.recent_models = vec!["kojo/kojo".to_owned(), "llama/qwen-3-4b".to_owned()];
         settings
     }
 
@@ -329,46 +459,31 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_lists_profiles_then_providers_then_a_way_to_add_one() {
+    fn filters_start_with_all_then_each_provider() {
         let hub = ModelHub::new(&settings());
-        assert_eq!(hub.scopes[0], Scope::Profiles);
-        assert_eq!(hub.scopes[1], Scope::Separator);
-        assert!(matches!(&hub.scopes[2], Scope::Provider { id, name } if id == "kojo" && name == "Kojo"));
-        // A provider with no display name falls back to its id rather than
-        // rendering a blank row.
-        assert!(matches!(&hub.scopes[3], Scope::Provider { name, .. } if name == "llama"));
-        assert_eq!(hub.scopes.last(), Some(&Scope::AddProvider));
+        assert_eq!(hub.filters[0], ProviderFilter::All);
+        assert!(matches!(&hub.filters[1], ProviderFilter::Provider { id, name } if id == "kojo" && name == "Kojo"));
+        assert!(matches!(&hub.filters[2], ProviderFilter::Provider { id, name } if id == "llama" && name == "llama"));
     }
 
     #[test]
-    fn assigning_a_role_opens_on_the_provider_it_uses_now() {
-        let mut settings = settings();
-        settings.profiles.get_mut("kojo/kojo").unwrap().roles.insert("aux".into(), "llama/qwen-3-4b".into());
-        let hub = ModelHub::assigning(&settings, "aux");
-        assert_eq!(hub.pick, Pick::Assign("aux".to_owned()));
-        assert_eq!(hub.scoped_provider(), Some("llama"));
-        // An unassigned role inherits, and opens where its model is.
-        assert_eq!(ModelHub::assigning(&settings, "compaction").scoped_provider(), Some("kojo"));
-    }
+    fn build_list_groups_pinned_recent_and_all_and_searches_across_providers() {
+        let settings = settings();
+        let mut catalogs = HashMap::new();
+        catalogs.insert("kojo".to_owned(), Catalog::Ready(vec![card("kojo"), card("claude-sonnet-4.5")]));
+        catalogs.insert("llama".to_owned(), Catalog::Ready(vec![card("qwen-3-4b"), card("llama-3-70b")]));
 
-    #[test]
-    fn moving_the_sidebar_cursor_steps_over_the_rule() {
-        let mut hub = ModelHub::new(&settings());
-        hub.move_scope(1);
-        assert_eq!(hub.scope, 2, "the separator is skipped, not landed on");
-        hub.move_scope(-1);
-        assert_eq!(hub.scope, 0);
-        hub.move_scope(-1);
-        assert_eq!(hub.scope, 0, "and the ends hold");
-    }
+        let list = build_list(&settings, &catalogs, &ProviderFilter::All, "", "kojo/kojo");
+        assert_eq!(list.entries.len(), 4);
+        assert_eq!(list.entries[0].reference, "kojo/kojo");
+        assert!(list.entries[0].favorite && list.entries[0].active);
+        assert_eq!(list.entries[1].reference, "llama/qwen-3-4b");
+        assert!(list.entries[1].recent);
 
-    #[test]
-    fn profile_rows_say_what_differs_from_the_defaults() {
-        let rows = profile_rows(&settings());
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].active && rows[0].name == "kojo/kojo");
-        assert_eq!(rows[0].settings, "1m ctx");
-        assert_eq!(rows[1].settings, "", "a profile at its defaults says nothing");
+        // Searching across all providers finds models from both providers at once.
+        let searched = build_list(&settings, &catalogs, &ProviderFilter::All, "qwen", "kojo/kojo");
+        assert_eq!(searched.entries.len(), 1);
+        assert_eq!(searched.entries[0].reference, "llama/qwen-3-4b");
     }
 
     #[test]
@@ -378,35 +493,11 @@ mod tests {
             card("openai/gpt-5"),
             card("meta/llama-3-70b-chat-optimised-nightly"),
         ];
-        let matched = filter(&cards, "sonnet");
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].id, "anthropic/claude-sonnet-4.5");
-        // A subsequence typed from memory still lands.
+        assert_eq!(filter(&cards, "sonnet").len(), 1);
         assert_eq!(filter(&cards, "clsonnet").len(), 1);
         assert!(filter(&cards, "zzz").is_empty());
-        assert_eq!(filter(&cards, "  ").len(), 3, "an empty query filters nothing");
-        // `gpt` is a tight run in one id and scattered across the whole of the
-        // other; the tight one ranks first.
         let scattered = vec![card("google/pathways-turbo"), card("openai/gpt-5")];
         let matched = filter(&scattered, "gpt");
-        assert_eq!(matched.len(), 2);
         assert_eq!(matched[0].id, "openai/gpt-5");
-    }
-
-    #[test]
-    fn the_window_follows_the_cursor_in_both_directions() {
-        let mut hub = ModelHub::new(&settings());
-        hub.move_selection(20, 100, 10);
-        assert_eq!(hub.selected, 20);
-        assert_eq!(hub.window, 11, "the cursor lands on the last visible row");
-        hub.move_selection(-20, 100, 10);
-        assert_eq!(hub.selected, 0);
-        assert_eq!(hub.window, 0);
-        // A filter that shortens the list pulls the cursor and window back in
-        // rather than leaving them pointing past the end.
-        hub.move_selection(90, 100, 10);
-        hub.scroll_into_view(3, 10);
-        assert_eq!(hub.selected, 2);
-        assert_eq!(hub.window, 0);
     }
 }

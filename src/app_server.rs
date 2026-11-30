@@ -909,7 +909,7 @@ impl App {
                 Ok(json!({"interrupting": self.turn_id.is_some()}))
             }
 
-            // ---- providers and profiles --------------------------------------
+            // ---- providers and models ----------------------------------------
             "presets/list" => Ok(json!({"presets": crate::providers::PRESETS.iter().map(|preset| json!({
                 "id": preset.id,
                 "name": preset.name,
@@ -927,10 +927,8 @@ impl App {
                 if !self.settings.providers.contains_key(id) {
                     return Err(anyhow!("no provider named `{id}`"));
                 }
-                if self.settings.profiles.get(&self.settings.default_profile).is_some_and(|p| p.provider() == id)
-                    && self.settings.profiles_on(id).len() == self.settings.profiles.len()
-                {
-                    return Err(anyhow!("every profile runs on {id}; add another provider before removing this one"));
+                if self.settings.providers.len() <= 1 && self.settings.active_provider() == Some(id) {
+                    return Err(anyhow!("{id} is the only configured provider; add another before removing it"));
                 }
                 let removed = self.settings.remove_provider(id);
                 crate::providers::drop_catalog(&self.config.paths, id);
@@ -938,8 +936,8 @@ impl App {
                     self.credentials.save(&self.config.paths)?;
                 }
                 self.settings.save(&self.config.paths)?;
-                self.reapply_profile()?;
-                Ok(json!({"removedProfiles": removed, "providers": self.provider_rows()}))
+                self.reapply_model()?;
+                Ok(json!({"removedModels": removed, "removedProfiles": removed, "providers": self.provider_rows(), "state": self.config_state()}))
             }
             "provider/models" => {
                 let id = params["id"].as_str().ok_or_else(|| anyhow!("id required"))?;
@@ -952,26 +950,65 @@ impl App {
                     "fetchedAt": catalog.fetched_at.to_rfc3339(),
                 }))
             }
-            "profiles/list" => Ok(json!({"profiles": self.profile_rows(), "active": self.config.profile})),
+            "models/list" => {
+                let only = params["provider"].as_str().filter(|p| !p.is_empty());
+                let refresh = params["refresh"].as_bool().unwrap_or(false);
+                self.list_all_models(only, refresh).await
+            }
+            "model/select" => {
+                let model = params["model"]
+                    .as_str()
+                    .or_else(|| params["id"].as_str())
+                    .ok_or_else(|| anyhow!("model required"))?;
+                self.select_model(model)?;
+                Ok(self.config_state())
+            }
+            "model/favorite" => {
+                let model = params["model"]
+                    .as_str()
+                    .or_else(|| params["id"].as_str())
+                    .ok_or_else(|| anyhow!("model required"))?;
+                let reference = self.settings.qualify(model);
+                let desired = params["favorite"].as_bool();
+                let is_fav = match desired {
+                    Some(true) => {
+                        if !self.settings.is_favorite(&reference) {
+                            self.settings.favorites.push(reference.clone());
+                        }
+                        true
+                    }
+                    Some(false) => {
+                        self.settings.favorites.retain(|item| item != &reference);
+                        false
+                    }
+                    None => self.settings.toggle_favorite(&reference),
+                };
+                self.settings.save(&self.config.paths)?;
+                Ok(json!({"model": reference, "favorite": is_fav, "favorites": self.settings.favorites}))
+            }
+            "model/overrides/save" => self.save_model_overrides(&params),
+            "roles/set" => self.set_role(&params),
+
+            // Deprecated profile shims — kept so older Desktop builds keep working.
+            "profiles/list" => Ok(json!({"profiles": self.profile_rows(), "active": self.config.model_ref()})),
             "profile/select" => {
                 let name = params["name"].as_str().ok_or_else(|| anyhow!("name required"))?;
-                self.select_profile(name)?;
+                self.select_model(name)?;
                 Ok(self.config_state())
             }
             "profile/save" => self.save_profile(&params),
             "profile/remove" => {
                 let name = params["name"].as_str().ok_or_else(|| anyhow!("name required"))?;
-                self.settings.remove_profile(name)?;
+                self.settings.favorites.retain(|item| item != name);
+                self.settings.recent_models.retain(|item| item != name);
+                self.settings.models.remove(name);
                 self.settings.save(&self.config.paths)?;
-                if self.config.profile == name {
-                    self.reapply_profile()?;
-                }
-                Ok(json!({"profiles": self.profile_rows(), "active": self.config.profile}))
+                Ok(json!({"profiles": self.profile_rows(), "active": self.config.model_ref()}))
             }
 
             // ---- models and config -----------------------------------------
-            // The active provider's models, as profiles name them. Kept for
-            // front ends that pick a model rather than a profile.
+            // The active provider's models. Kept for older front ends; newer
+            // clients should use `models/list`.
             "model/list" => {
                 if !self.config.is_configured() {
                     return Ok(json!({"models": []}));
@@ -990,12 +1027,12 @@ impl App {
             }
             "config/read" => Ok(json!({
                 "settings": serde_json::to_value(&self.settings)?,
-                // The choices behind the enum-valued settings, so a client can
-                // offer a real picker instead of a free-text box it cannot
-                // validate. Keyed by dotted path into `settings`.
                 "choices": settings_choices(),
-                "profile": self.config.profile,
+                "profile": self.config.model_ref(),
                 "model": self.config.model_ref(),
+                "favorites": self.settings.favorites,
+                "recentModels": self.settings.recent_models,
+                "roles": self.settings.roles,
                 "baseUrl": self.config.connection.base_url,
                 "workspace": self.config.workspace,
                 "mode": self.mode().label().to_ascii_lowercase(),
@@ -1003,21 +1040,16 @@ impl App {
                 "reasoningEffort": self.config.reasoning_effort.map(|effort| effort.label()),
                 "contextWindow": self.config.model_limits.context_window,
             })),
-            // One key at a time: the client does not have to round-trip the
-            // whole settings tree to flip a switch, and a malformed edit
-            // cannot take the rest of the settings with it.
             "config/value/write" => {
                 let key = params["key"].as_str().unwrap_or_default();
                 let value = params.get("value").cloned().unwrap_or(Value::Null);
                 self.write_config_value(key, value)
             }
-            // Settings save mid-turn too: the running turn keeps what it
-            // started with, and the next one runs what they say.
             "config/write" => {
                 let settings: Settings = serde_json::from_value(params["settings"].clone())?;
                 settings.save(&self.config.paths)?;
                 self.settings = settings;
-                self.reapply_profile()?;
+                self.reapply_model()?;
                 Ok(json!({"saved": true}))
             }
 
@@ -1129,28 +1161,10 @@ impl App {
 
     fn write_config_value(&mut self, key: &str, value: Value) -> Result<Value> {
         match key {
-            "profile" => {
-                let name = value.as_str().ok_or_else(|| anyhow!("profile must be a name"))?;
-                self.select_profile(name)?;
+            "profile" | "model" => {
+                let model = value.as_str().ok_or_else(|| anyhow!("{key} must be a model reference"))?;
+                self.select_model(model)?;
             }
-            // A model for the active profile, as `provider/model` or an id on
-            // its own provider. The profile picker is the newer way.
-            "model" => {
-                let model = value.as_str().ok_or_else(|| anyhow!("model must be a string"))?;
-                let name = self.config.profile.clone();
-                let profile = self.settings.profiles.get(&name).ok_or_else(|| anyhow!("no active profile"))?;
-                let reference = self.settings.qualify(model, profile);
-                self.settings.target(&reference, &self.credentials)?;
-                if let Some(profile) = self.settings.profiles.get_mut(&name) {
-                    profile.model = reference;
-                }
-                self.settings.save(&self.config.paths)?;
-                self.reapply_profile()?;
-            }
-            // Reasoning effort rides the profile, the way `/effort` writes it
-            // in the TUI: the two front ends are one install, and a level set
-            // in the window would be baffling if the terminal ignored it.
-            // `null` means "let the endpoint decide".
             "reasoning_effort" => {
                 let effort = match value {
                     Value::Null => None,
@@ -1161,12 +1175,14 @@ impl App {
                     ),
                     _ => return Err(anyhow!("effort must be a string or null")),
                 };
+                self.settings.effort = effort;
+                if !self.settings.model.trim().is_empty() {
+                    let model_ref = self.settings.model.clone();
+                    self.settings.update_model_settings(&model_ref, |m| m.reasoning_effort = None);
+                }
+                self.settings.save(&self.config.paths)?;
                 self.config.reasoning_effort = effort;
                 self.provider = Provider::with_tokens(&self.config, self.tokens.clone())?;
-                if let Some(profile) = self.settings.profiles.get_mut(&self.config.profile) {
-                    profile.reasoning_effort = effort;
-                    self.settings.save(&self.config.paths)?;
-                }
             }
             // AUTO or YOLO for this session; the older names still parse.
             "mode" => {
@@ -1284,11 +1300,14 @@ impl App {
         notify("thread/mode/updated", json!({"threadId": self.thread_id(), "mode": mode.label().to_ascii_lowercase()}));
     }
 
-    /// What `config/value/write` and the profile methods answer with.
+    /// What `config/value/write` and the model methods answer with.
     fn config_state(&self) -> Value {
         json!({
-            "profile": self.config.profile,
+            "profile": self.config.model_ref(),
             "model": self.config.model_ref(),
+            "favorites": self.settings.favorites,
+            "recentModels": self.settings.recent_models,
+            "roles": self.settings.roles,
             "mode": self.mode().label().to_ascii_lowercase(),
             "autoApprove": self.yolo.load(Ordering::Relaxed),
             "reasoningEffort": self.config.reasoning_effort.map(|effort| effort.label()),
@@ -1303,41 +1322,171 @@ impl App {
         })
     }
 
-    /// Make `name` the active profile, for this session and as the default.
-    fn select_profile(&mut self, name: &str) -> Result<()> {
-        if !self.settings.profiles.contains_key(name) {
-            return Err(anyhow!("no profile named `{name}`"));
-        }
-        self.settings.default_profile = name.to_owned();
+    /// Switch the session and default model to `model` (`provider/model`, or a
+    /// bare model id qualified against the active provider).
+    fn select_model(&mut self, model: &str) -> Result<()> {
+        let reference = self.settings.qualify(model);
+        self.settings.target(&reference, &self.credentials)?;
+        self.settings.select_model(&reference);
         self.settings.save(&self.config.paths)?;
-        self.reapply_profile()
+        self.reapply_model()
     }
 
-    /// Point the session at the default profile as it now stands, after a
-    /// change to it, its provider, or which profile is the default.
-    fn reapply_profile(&mut self) -> Result<()> {
-        let name = self.settings.default_profile.clone();
-        if !self.settings.profiles.contains_key(&name) {
+    /// Point the session at `self.settings.model` after a change to it, its
+    /// overrides, its provider, or background roles.
+    fn reapply_model(&mut self) -> Result<()> {
+        if !self.settings.is_configured() {
             return Ok(());
         }
+        let reference = self.settings.model.clone();
         let previous = self.config.model_ref();
-        self.config.use_profile(&self.settings, &self.credentials, &name)?;
-        // What the old model spent so far is credited to it before the
-        // ledger starts counting for the new one.
+        self.config.use_model(&self.settings, &self.credentials, &reference)?;
         if let Some(usage) = &self.usage
             && previous != self.config.model_ref()
         {
             usage.note_model(&self.config.model);
         }
-        // Another model has none of this thread cached.
         if previous != self.config.model_ref() {
             self.stop_idle_compaction();
         }
         let mut provider = Provider::with_tokens(&self.config, self.tokens.clone())?;
         provider.adopt_session(&self.provider);
         self.provider = provider;
-        notify("thread/profile/updated", self.config_state());
+        let state = self.config_state();
+        notify("thread/model/updated", state.clone());
+        notify("thread/profile/updated", state);
         Ok(())
+    }
+
+    /// Unified model catalog across all configured providers (or `only` one).
+    async fn list_all_models(&self, only: Option<&str>, refresh: bool) -> Result<Value> {
+        if let Some(only) = only
+            && !self.settings.providers.contains_key(only)
+        {
+            return Err(anyhow!("no provider named `{only}`"));
+        }
+        let active = self.config.model_ref();
+        let mut models = Vec::new();
+        for (id, provider) in self.settings.providers.iter().filter(|(id, _)| only.is_none_or(|o| o == id.as_str())) {
+            let connection = crate::providers::Connection::resolve(id, provider, &self.credentials);
+            let Ok(catalog) = crate::providers::catalog(&self.config.paths, &connection, refresh).await else {
+                continue;
+            };
+            let provider_name = provider.display_name(id);
+            for card in &catalog.models {
+                let reference = crate::providers::join_ref(id, &card.id);
+                let overrides = self.settings.models.get(&reference);
+                models.push(json!({
+                    "id": reference,
+                    "provider": id,
+                    "providerName": provider_name,
+                    "model": card.id,
+                    "name": card.name,
+                    "description": card.description,
+                    "contextLength": card.context_length,
+                    "maxOutputTokens": card.max_output_tokens,
+                    "inputCost": card.input_cost,
+                    "outputCost": card.output_cost,
+                    "reasoning": card.reasoning,
+                    "vision": card.vision,
+                    "active": reference == active,
+                    "favorite": self.settings.is_favorite(&reference),
+                    "recent": self.settings.recent_models.iter().any(|r| r == &reference),
+                    "overrides": overrides,
+                }));
+            }
+        }
+        Ok(json!({
+            "models": models,
+            "active": active,
+            "favorites": self.settings.favorites,
+            "recent": self.settings.recent_models,
+            "effort": self.config.reasoning_effort.map(|e| e.label()),
+            "roles": self.settings.roles,
+        }))
+    }
+
+    /// Save per-model overrides (`contextWindow`, `maxOutputTokens`,
+    /// `reasoningEffort`, `toolFormat`, `upstreams`, `allowFallbacks`).
+    fn save_model_overrides(&mut self, params: &Value) -> Result<Value> {
+        let model = params["model"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            .ok_or_else(|| anyhow!("model required, as provider/model"))?;
+        let reference = self.settings.qualify(model);
+        self.settings.target(&reference, &self.credentials)?;
+        let tokens = |key: &str| -> Result<Option<Option<usize>>> {
+            match params.get(key) {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(None)),
+                Some(Value::Number(number)) => Ok(Some(number.as_u64().map(|v| v as usize))),
+                Some(Value::String(text)) if text.trim().is_empty() => Ok(Some(None)),
+                Some(Value::String(text)) => Ok(Some(Some(crate::model_info::parse_tokens(text)?))),
+                Some(_) => Err(anyhow!("{key} must be a number of tokens")),
+            }
+        };
+        let context = tokens("contextWindow")?;
+        let output = tokens("maxOutputTokens")?;
+        let effort = match params.get("reasoningEffort") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(text)) if text.is_empty() || text == "auto" => Some(None),
+            Some(Value::String(text)) => Some(Some(
+                crate::config::ReasoningEffort::parse(text).ok_or_else(|| anyhow!("unknown effort `{text}`"))?,
+            )),
+            Some(_) => return Err(anyhow!("reasoningEffort must be a string or null")),
+        };
+        let tool_format = params.get("toolFormat").map(|v| {
+            v.as_str().map(str::to_owned).filter(|f| !f.is_empty() && f != "auto")
+        });
+        let upstreams = params.get("upstreams").map(string_list);
+        let allow_fallbacks = params.get("allowFallbacks").and_then(Value::as_bool);
+
+        self.settings.update_model_settings(&reference, |entry| {
+            if let Some(c) = context {
+                entry.context_window = c;
+            }
+            if let Some(o) = output {
+                entry.max_output_tokens = o;
+            }
+            if let Some(e) = effort {
+                entry.reasoning_effort = e;
+            }
+            if let Some(fmt) = tool_format {
+                entry.tool_format = fmt;
+            }
+            if let Some(list) = upstreams {
+                entry.upstreams = list;
+            }
+            if let Some(allow) = allow_fallbacks {
+                entry.allow_fallbacks = allow;
+            }
+        });
+        self.settings.save(&self.config.paths)?;
+        if self.settings.model == reference {
+            self.reapply_model()?;
+        }
+        Ok(json!({
+            "model": reference,
+            "overrides": self.settings.models.get(&reference),
+            "state": self.config_state(),
+        }))
+    }
+
+    /// Assign or clear a background role (`aux`, `review`, `subagent`, `compaction`).
+    fn set_role(&mut self, params: &Value) -> Result<Value> {
+        let role = params["role"].as_str().ok_or_else(|| anyhow!("role required"))?;
+        if crate::roles::role(role).is_none() || role == "default" {
+            return Err(anyhow!("unknown role `{role}`"));
+        }
+        let model = params["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(|m| self.settings.qualify(m));
+        if let Some(ref reference) = model {
+            self.settings.target(reference, &self.credentials)?;
+        }
+        self.settings.set_role_model(role, model);
+        self.settings.save(&self.config.paths)?;
+        self.reapply_model()?;
+        Ok(json!({"roles": self.settings.roles, "state": self.config_state()}))
     }
 
     fn provider_rows(&self) -> Vec<Value> {
@@ -1366,28 +1515,39 @@ impl App {
                     "modelsUrl": provider.models_url,
                     "models": provider.models,
                     "local": provider.is_local(),
+                    "active": self.settings.active_provider() == Some(id.as_str()),
                     "modelCount": catalog.as_ref().map(|catalog| catalog.models.len()),
-                    "profiles": self.settings.profiles_on(id),
                 })
             })
             .collect()
     }
 
+    /// Backwards-compatible profile rows synthesized from active/favorite/recent models.
     fn profile_rows(&self) -> Vec<Value> {
-        self.settings
-            .profiles
-            .iter()
-            .map(|(name, profile)| {
+        let mut refs: Vec<String> = Vec::new();
+        if !self.settings.model.is_empty() {
+            refs.push(self.settings.model.clone());
+        }
+        for item in self.settings.favorites.iter().chain(self.settings.recent_models.iter()) {
+            if !refs.contains(item) {
+                refs.push(item.clone());
+            }
+        }
+        refs.into_iter()
+            .map(|reference| {
+                let provider = crate::providers::split_ref(&reference).map_or("", |(p, _)| p);
+                let overrides = self.settings.model_settings(&reference);
                 json!({
-                    "name": name,
-                    "model": profile.model,
-                    "provider": profile.provider(),
-                    "active": *name == self.config.profile,
-                    "contextWindow": profile.context_window,
-                    "maxOutputTokens": profile.max_output_tokens,
-                    "reasoningEffort": profile.reasoning_effort,
-                    "toolFormat": profile.tool_format,
-                    "roles": profile.roles,
+                    "name": reference,
+                    "model": reference,
+                    "provider": provider,
+                    "active": reference == self.config.model_ref(),
+                    "favorite": self.settings.is_favorite(&reference),
+                    "contextWindow": overrides.context_window,
+                    "maxOutputTokens": overrides.max_output_tokens,
+                    "reasoningEffort": overrides.reasoning_effort.or(self.settings.effort),
+                    "toolFormat": overrides.tool_format,
+                    "roles": self.settings.roles,
                 })
             })
             .collect()
@@ -1482,89 +1642,46 @@ impl App {
         self.settings.providers.insert(id.clone(), provider);
         self.settings.save(&self.config.paths)?;
         crate::providers::drop_catalog(&self.config.paths, &id);
-        if self.settings.profiles.get(&self.config.profile).is_some_and(|profile| profile.provider() == id) {
-            self.reapply_profile()?;
+        if self.settings.active_provider() == Some(id.as_str()) {
+            self.reapply_model()?;
         }
         let row = self.provider_rows().into_iter().find(|row| row["id"] == id.as_str()).unwrap_or(Value::Null);
         Ok(json!({"id": id, "provider": row}))
     }
 
-    /// Add or change a profile. A new one needs a `model` (`provider/model`)
-    /// and is named after it unless a `name` is given; `previousName` renames.
-    /// Limits and effort take `null` for "detect / provider default". The
-    /// first profile there is, or one saved with `select`, becomes active.
+    /// Backwards-compatible shim for `profile/save`: writes per-model overrides,
+    /// optional roles, and optionally selects the model.
     fn save_profile(&mut self, params: &Value) -> Result<Value> {
-        let previous = params["previousName"].as_str().filter(|name| self.settings.profiles.contains_key(*name));
-        let mut profile = previous.and_then(|name| self.settings.profiles.get(name).cloned()).unwrap_or_default();
-        if let Some(model) = params["model"].as_str().filter(|model| !model.trim().is_empty()) {
-            self.settings.target(model.trim(), &self.credentials)?;
-            profile.model = model.trim().to_owned();
-        }
-        if profile.model.is_empty() {
-            return Err(anyhow!("a profile needs a model, as provider/model"));
-        }
-        let tokens = |key: &str| -> Result<Option<Option<usize>>> {
-            match params.get(key) {
-                None => Ok(None),
-                Some(Value::Null) => Ok(Some(None)),
-                Some(Value::Number(number)) => Ok(Some(number.as_u64().map(|value| value as usize))),
-                Some(Value::String(text)) if text.trim().is_empty() => Ok(Some(None)),
-                Some(Value::String(text)) => Ok(Some(Some(crate::model_info::parse_tokens(text)?))),
-                Some(_) => Err(anyhow!("{key} must be a number of tokens")),
-            }
-        };
-        if let Some(context) = tokens("contextWindow")? {
-            profile.context_window = context;
-        }
-        if let Some(output) = tokens("maxOutputTokens")? {
-            profile.max_output_tokens = output;
-        }
-        match params.get("reasoningEffort") {
-            Some(Value::Null) => profile.reasoning_effort = None,
-            Some(Value::String(text)) if text.is_empty() || text == "auto" => profile.reasoning_effort = None,
-            Some(Value::String(text)) => {
-                profile.reasoning_effort = Some(
-                    crate::config::ReasoningEffort::parse(text).ok_or_else(|| anyhow!("unknown effort `{text}`"))?,
-                )
-            }
-            _ => {}
-        }
-        if let Some(format) = params.get("toolFormat") {
-            profile.tool_format = format.as_str().map(str::to_owned).filter(|format| !format.is_empty());
-        }
+        let model = params["model"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| params["previousName"].as_str())
+            .ok_or_else(|| anyhow!("a model is required, as provider/model"))?;
+        let reference = self.settings.qualify(model);
+        let mut overrides_params = params.clone();
+        overrides_params["model"] = json!(reference);
+        self.save_model_overrides(&overrides_params)?;
         if let Some(roles) = params.get("roles").and_then(Value::as_object) {
-            for (role, model) in roles {
+            for (role, target) in roles {
                 if crate::roles::role(role).is_none() || role == "default" {
                     return Err(anyhow!("unknown role `{role}`"));
                 }
-                let model = model.as_str().map(str::trim).filter(|model| !model.is_empty()).map(str::to_owned);
-                if let Some(model) = &model {
-                    self.settings.target(model, &self.credentials)?;
+                let target = target.as_str().map(str::trim).filter(|m| !m.is_empty()).map(|m| self.settings.qualify(m));
+                if let Some(ref r) = target {
+                    self.settings.target(r, &self.credentials)?;
                 }
-                profile.set_role_model(role, model);
+                self.settings.set_role_model(role, target);
             }
         }
-        let name = match params["name"].as_str().filter(|name| !name.trim().is_empty()) {
-            Some(name) => crate::config::validate_profile_name(name)?.to_owned(),
-            None => previous.map(str::to_owned).unwrap_or_else(|| self.settings.unused_profile_name(&profile.model)),
-        };
-        if let Some(previous) = previous
-            && previous != name
-        {
-            self.settings.rename_profile(previous, &name)?;
-        } else if previous.is_none() && self.settings.profiles.contains_key(&name) {
-            return Err(anyhow!("a profile named `{name}` already exists"));
-        }
-        self.settings.profiles.insert(name.clone(), profile);
         let select = params["select"].as_bool().unwrap_or(false) || !self.config.is_configured();
         if select {
-            self.settings.default_profile = name.clone();
+            self.settings.select_model(&reference);
         }
         self.settings.save(&self.config.paths)?;
-        if select || self.settings.default_profile == name {
-            self.reapply_profile()?;
+        if select || self.settings.model == reference {
+            self.reapply_model()?;
         }
-        Ok(json!({"name": name, "profiles": self.profile_rows(), "state": self.config_state()}))
+        Ok(json!({"name": reference, "profiles": self.profile_rows(), "state": self.config_state()}))
     }
 
     /// Refuse state swaps while a turn is in flight. Replacing the history

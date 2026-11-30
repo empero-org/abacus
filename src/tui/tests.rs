@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    config::{AbacusPaths, Profile},
+    config::{AbacusPaths, ModelSettings},
     providers::ProviderConfig,
     services::AgentServices,
 };
@@ -344,7 +344,7 @@ async fn aux_model_drives_the_secondary_provider_and_defaults_to_main() {
 }
 
 #[tokio::test]
-async fn switching_profiles_moves_the_session_to_the_other_provider() {
+async fn switching_models_moves_the_session_to_the_other_provider() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
     app.settings.providers.insert(
         "claude".into(),
@@ -355,19 +355,18 @@ async fn switching_profiles_moves_the_session_to_the_other_provider() {
             ..Default::default()
         },
     );
-    app.settings.profiles.insert("claude".into(), Profile::for_model("claude/claude-opus-4-8"));
 
-    app.switch_profile("claude");
-    assert_eq!(app.config.profile, "claude");
+    app.use_model("claude/claude-opus-4-8");
     assert_eq!(app.config.model, "claude-opus-4-8");
+    assert_eq!(app.config.model_ref(), "claude/claude-opus-4-8");
     assert_eq!(app.config.connection.protocol, ProviderProtocol::Anthropic);
     assert_eq!(app.config.connection.request_url(), "https://api.anthropic.com/v1/messages");
 
-    // And back: the wire format and URL follow the profile, not the last one.
-    app.switch_profile("test");
+    // And back: the wire format and URL follow the model's provider.
+    app.use_model("test/test-model");
     assert_eq!(app.config.connection.protocol, ProviderProtocol::ChatCompletions);
     assert_eq!(app.config.connection.base_url, "http://127.0.0.1:9/v1");
-    assert_eq!(app.settings.default_profile, "test", "a switch is also the default for the next launch");
+    assert_eq!(app.settings.model, "test/test-model", "a switch is also the default for the next launch");
 }
 
 #[test]
@@ -708,129 +707,84 @@ fn fork_without_a_conversation_reports_instead_of_creating() {
 }
 
 #[test]
-fn the_profile_row_opens_the_hub_which_switches_profiles() {
+fn the_model_row_opens_the_picker_which_switches_models() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    extra_profile(&mut app, "second", "other-model");
+    app.catalogs.insert(
+        "test".to_owned(),
+        crate::model_hub::Catalog::Ready(vec![
+            hub_card("other-model", 128_000, 0.0, 0.0),
+            hub_card("test-model", 128_000, 0.0, 0.0),
+        ]),
+    );
     app.open_config_tab(0);
-    app.cycle_config_value(ConfigKey::Profile).unwrap();
-    let hub = app.model_hub.as_ref().expect("the hub");
-    assert_eq!(*hub.current_scope(), crate::model_hub::Scope::Profiles);
+    app.cycle_config_value(ConfigKey::Model).unwrap();
+    assert!(app.model_hub.is_some());
 
-    let rows = crate::model_hub::profile_rows(&app.settings);
-    let index = rows.iter().position(|row| row.name == "second").expect("second profile listed");
-    app.model_hub.as_mut().unwrap().selected = index;
+    // Search for `other` and press Enter to switch directly.
+    for ch in "other".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.settings.default_profile, "second");
+    assert_eq!(app.settings.model, "test/other-model");
     assert_eq!(app.config.model, "other-model");
     assert!(app.model_hub.is_none());
 }
 
-fn extra_profile(app: &mut App, name: &str, model: &str) {
-    extra_profile_with_limits(app, name, model, None, None);
-}
-
-fn extra_profile_with_limits(
-    app: &mut App,
-    name: &str,
-    model: &str,
-    context_window: Option<usize>,
-    max_output_tokens: Option<usize>,
-) {
-    app.settings.profiles.insert(
-        name.to_owned(),
-        Profile { context_window, max_output_tokens, ..Profile::for_model(&format!("test/{model}")) },
-    );
-}
-
 #[test]
-fn switching_profiles_applies_that_profiles_token_limits() {
+fn switching_models_applies_per_model_token_limits() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    extra_profile_with_limits(&mut app, "claude", "claude", Some(1_000_000), Some(64_000));
-    extra_profile_with_limits(&mut app, "local", "codestral", Some(128_000), Some(8_000));
+    app.settings.models.insert(
+        "test/claude".into(),
+        ModelSettings {
+            context_window: Some(1_000_000),
+            max_output_tokens: Some(64_000),
+            ..ModelSettings::default()
+        },
+    );
+    app.settings.models.insert(
+        "test/codestral".into(),
+        ModelSettings {
+            context_window: Some(128_000),
+            max_output_tokens: Some(8_000),
+            ..ModelSettings::default()
+        },
+    );
 
-    app.settings.default_profile = "claude".into();
-    app.save_and_apply_settings().unwrap();
+    app.use_model("test/claude");
     assert_eq!(app.config.model_limits.context_window, 1_000_000);
     assert_eq!(app.config.model_limits.configured_output_tokens, Some(64_000));
 
-    app.settings.default_profile = "local".into();
-    app.save_and_apply_settings().unwrap();
+    app.use_model("test/codestral");
     assert_eq!(app.config.model, "codestral");
     assert_eq!(app.config.model_limits.context_window, 128_000);
     assert_eq!(app.config.model_limits.configured_output_tokens, Some(8_000));
 }
 
 #[test]
-fn the_profile_hub_renames_a_profile() {
+fn model_slash_command_opens_the_picker_or_switches_directly() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    extra_profile(&mut app, "second", "other-model");
-    app.open_model_hub();
-    let index = crate::model_hub::profile_rows(&app.settings).iter().position(|row| row.name == "second").unwrap();
-    app.model_hub.as_mut().unwrap().selected = index;
-    press(&mut app, KeyCode::Char('r'));
-    if let Some(crate::model_hub::HubPrompt::Rename { input, .. }) =
-        app.model_hub.as_mut().and_then(|hub| hub.prompt.as_mut())
-    {
-        input.clear();
-        input.insert_str("fast local");
-    }
-    press(&mut app, KeyCode::Enter);
-    assert!(!app.settings.profiles.contains_key("second"));
-    assert_eq!(app.settings.profiles["fast local"].model, "test/other-model", "names are free text");
-}
 
-#[test]
-fn the_profile_hub_refuses_to_delete_the_last_profile() {
-    let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    app.open_model_hub();
-    press(&mut app, KeyCode::Char('d'));
-    assert!(app.model_hub.as_ref().unwrap().prompt.is_none());
-    assert!(app.status.contains("only profile"), "{}", app.status);
-    assert!(app.settings.profiles.contains_key("test"));
-}
-
-#[test]
-fn deleting_the_active_profile_switches_to_another() {
-    let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    extra_profile(&mut app, "second", "other-model");
-    app.open_model_hub();
-    let index = crate::model_hub::profile_rows(&app.settings).iter().position(|row| row.name == "test").unwrap();
-    app.model_hub.as_mut().unwrap().selected = index;
-    press(&mut app, KeyCode::Char('d'));
-    press(&mut app, KeyCode::Enter);
-    assert!(!app.settings.profiles.contains_key("test"));
-    assert_eq!(app.settings.default_profile, "second");
-    assert_eq!(app.config.profile, "second");
-    assert_eq!(app.config.model, "other-model");
-}
-
-#[test]
-fn profile_slash_command_opens_the_hub_or_switches_by_name() {
-    let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    extra_profile(&mut app, "second", "other-model");
-    extra_profile(&mut app, "third", "third-model");
-
-    assert!(app.slash_command("/profile"));
-    assert!(app.model_hub.is_some(), "a bare /profile opens the hub");
+    assert!(app.slash_command("/model"));
+    assert!(app.model_hub.is_some(), "a bare /model opens the picker");
     app.model_hub = None;
 
-    assert!(app.slash_command("/profile second"));
-    assert_eq!(app.settings.default_profile, "second");
+    assert!(app.slash_command("/model test/other-model"));
+    assert_eq!(app.settings.model, "test/other-model");
     assert_eq!(app.config.model, "other-model");
 
-    // A unique part of a name is enough; an ambiguous one says so.
-    assert!(app.slash_command("/profile thi"));
-    assert_eq!(app.config.profile, "third");
-    assert!(app.slash_command("/profile nowhere"));
-    assert!(app.entries.last().unwrap().text.contains("No profile matches"));
-    // The old names reach the same place.
-    assert!(app.slash_command("/model"));
+    // Unqualified query opens the picker pre-filtered to that query.
+    assert!(app.slash_command("/model sonnet"));
+    assert_eq!(app.model_hub.as_ref().map(|h| h.search.as_str()), Some("sonnet"));
+    app.model_hub = None;
+
+    // Legacy `/profile` alias reaches the same picker.
+    assert!(app.slash_command("/profile"));
     assert!(app.model_hub.is_some());
 }
 
 #[test]
-fn profile_is_offered_by_the_command_palette() {
-    assert!(SLASH_COMMANDS.iter().any(|(command, _)| *command == "/profile"));
+fn model_is_offered_by_the_command_palette() {
+    assert!(SLASH_COMMANDS.iter().any(|(command, _)| *command == "/model"));
 }
 
 #[test]
@@ -841,8 +795,7 @@ fn adding_a_custom_provider_asks_for_its_url_then_shows_its_models() {
     let panel = app.config_panel.as_ref().expect("the provider editor");
     assert_eq!(panel.provider.as_deref(), Some("custom"));
     assert_eq!(panel.editing.as_ref().map(|(key, _)| *key), Some(ConfigKey::ProviderUrl));
-    // The session keeps running what it ran: a provider is not a profile.
-    assert_eq!(app.config.profile, "test");
+    assert_eq!(app.config.model_ref(), "test/test-model");
 
     if let Some((_, input)) = app.config_panel.as_mut().and_then(|panel| panel.editing.as_mut()) {
         input.clear();
@@ -850,7 +803,6 @@ fn adding_a_custom_provider_asks_for_its_url_then_shows_its_models() {
     }
     app.commit_config_edit();
     assert_eq!(app.settings.providers["custom"].base_url, "http://127.0.0.1:9/v1", "a scheme is added");
-    // No profile uses it yet, so its model list opens.
     assert_eq!(app.model_hub.as_ref().and_then(|hub| hub.scoped_provider()), Some("custom"));
 }
 
@@ -870,22 +822,18 @@ fn a_hosted_provider_without_a_key_asks_for_one() {
 }
 
 #[test]
-fn picking_a_model_in_a_providers_list_makes_its_profile() {
+fn picking_a_model_switches_and_records_recent() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
     app.catalogs
         .insert("test".to_owned(), crate::model_hub::Catalog::Ready(vec![hub_card("qwen-3-4b", 32_000, 0.0, 0.0)]));
     app.open_provider_models("test");
+    for ch in "qwen".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.config.profile, "test/qwen-3-4b", "named after the model");
+    assert_eq!(app.config.model_ref(), "test/qwen-3-4b");
     assert_eq!(app.config.model, "qwen-3-4b");
-    assert_eq!(app.settings.profiles["test"].model, "test/test-model", "the other profile is untouched");
-
-    // Picking it again switches to that profile rather than making another.
-    app.switch_profile("test");
-    app.open_provider_models("test");
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.config.profile, "test/qwen-3-4b");
-    assert_eq!(app.settings.profiles.len(), 2);
+    assert_eq!(app.settings.recent_models.first().map(String::as_str), Some("test/qwen-3-4b"));
 }
 
 #[test]
@@ -1382,31 +1330,26 @@ fn output_token_override_applies_live_and_clears_back_to_auto() {
     // wire value in one step — this is the /config escape hatch for a
     // provider that rejects the detected max_tokens.
     edit(&mut app, ConfigKey::MaxOutput, "64k");
-    let profile = app.settings.profiles.get(&app.settings.default_profile).expect("active profile");
-    assert_eq!(profile.max_output_tokens, Some(64_000));
+    assert_eq!(app.settings.model_settings("test/test-model").max_output_tokens, Some(64_000));
     assert_eq!(app.config.model_limits.configured_output_tokens, Some(64_000));
     assert!(app.status.contains("saved"), "{}", app.status);
 
     // Context window accepts m-suffixed values.
     edit(&mut app, ConfigKey::ContextWindow, "1m");
-    let profile = app.settings.profiles.get(&app.settings.default_profile).expect("active profile");
-    assert_eq!(profile.context_window, Some(1_000_000));
+    assert_eq!(app.settings.model_settings("test/test-model").context_window, Some(1_000_000));
     assert_eq!(app.config.model_limits.context_window, 1_000_000);
 
     // Blank (or "auto") clears the override and re-resolves.
     edit(&mut app, ConfigKey::MaxOutput, "");
-    let profile = app.settings.profiles.get(&app.settings.default_profile).expect("active profile");
-    assert_eq!(profile.max_output_tokens, None);
+    assert_eq!(app.settings.model_settings("test/test-model").max_output_tokens, None);
     edit(&mut app, ConfigKey::ContextWindow, "auto");
-    let profile = app.settings.profiles.get(&app.settings.default_profile).expect("active profile");
-    assert_eq!(profile.context_window, None);
+    assert_eq!(app.settings.model_settings("test/test-model").context_window, None);
     assert_ne!(app.config.model_limits.source, crate::model_info::LimitSource::Override);
 
     // Garbage is rejected without changing anything.
     edit(&mut app, ConfigKey::MaxOutput, "lots");
     assert!(app.status.contains("configuration error"), "{}", app.status);
-    let profile = app.settings.profiles.get(&app.settings.default_profile).expect("active profile");
-    assert_eq!(profile.max_output_tokens, None);
+    assert_eq!(app.settings.model_settings("test/test-model").max_output_tokens, None);
 }
 
 #[test]
@@ -1677,7 +1620,7 @@ fn mode_is_offered_by_the_command_palette() {
 }
 
 #[test]
-fn upstream_routing_is_a_profile_setting() {
+fn upstream_routing_is_a_model_override() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
     let edit = |app: &mut App, text: &str| {
         let mut input = InputBuffer::new();
@@ -1686,25 +1629,23 @@ fn upstream_routing_is_a_profile_setting() {
         app.commit_config_edit();
     };
     edit(&mut app, "Together, Anthropic");
-    // Order is meaningful — it is a preference list, not a set.
-    assert_eq!(app.settings.profiles["test"].upstreams, vec!["Together", "Anthropic"]);
+    assert_eq!(app.settings.model_settings("test/test-model").upstreams, vec!["Together", "Anthropic"]);
     assert_eq!(app.config.routing.order, vec!["Together", "Anthropic"], "applied live");
-    // Whitespace separation works too, since both read naturally.
     edit(&mut app, "DeepInfra Novita");
-    assert_eq!(app.settings.profiles["test"].upstreams, vec!["DeepInfra", "Novita"]);
+    assert_eq!(app.settings.model_settings("test/test-model").upstreams, vec!["DeepInfra", "Novita"]);
     edit(&mut app, "");
-    assert!(app.settings.profiles["test"].upstreams.is_empty());
+    assert!(app.settings.model_settings("test/test-model").upstreams.is_empty());
 }
 
 #[test]
-fn strict_routing_is_a_switch_on_the_profile() {
+fn strict_routing_is_a_switch_on_the_model() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    assert!(app.settings.profiles["test"].allow_fallbacks, "on by default");
+    assert!(app.settings.model_settings("test/test-model").allow_fallbacks, "on by default");
     app.cycle_config_value(ConfigKey::Fallbacks).unwrap();
-    assert!(!app.settings.profiles["test"].allow_fallbacks);
+    assert!(!app.settings.model_settings("test/test-model").allow_fallbacks);
     assert!(!app.config.routing.allow_fallbacks);
     app.cycle_config_value(ConfigKey::Fallbacks).unwrap();
-    assert!(app.settings.profiles["test"].allow_fallbacks);
+    assert!(app.settings.model_settings("test/test-model").allow_fallbacks);
 }
 
 #[test]
@@ -1762,7 +1703,7 @@ fn polished_layout_renders_at_standard_and_compact_sizes() {
         app.config_panel = Some(panel());
         let rendered = render(&mut app, width, height);
         assert!(rendered.contains("CONFIGURATION"));
-        assert!(rendered.contains("Active profile"));
+        assert!(rendered.contains("Reasoning effort"));
 
         app.config_panel = None;
         app.open_feedback();
@@ -1819,7 +1760,7 @@ fn semantic_diff_approval_renders_at_standard_and_compact_sizes() {
 #[test]
 fn config_changes_are_saved_and_live_immediately() {
     let (directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    app.settings.profiles.get_mut("test").unwrap().model = "test/new-model".into();
+    app.settings.select_model("test/new-model");
     app.settings.agent.max_steps = 64;
     app.settings.ui.vim_mode = false;
     app.save_and_apply_settings().unwrap();
@@ -1828,7 +1769,7 @@ fn config_changes_are_saved_and_live_immediately() {
     assert_eq!(app.mode, InputMode::Insert);
     assert!(!app.reload_services, "none of this is where extensions come from");
     let saved = Settings::load(&AbacusPaths::under(directory.path().join("home"))).unwrap();
-    assert_eq!(saved.profiles["test"].model, "test/new-model");
+    assert_eq!(saved.model, "test/new-model");
     assert_eq!(saved.agent.max_steps, 64);
 }
 
@@ -1954,7 +1895,7 @@ fn slash_palette_lists_every_command_not_just_six() {
     let all = slash_suggestions("/");
     assert_eq!(all.len(), SLASH_COMMANDS.len());
     assert!(all.len() > 6);
-    assert!(all.iter().any(|(command, _)| *command == "/profile"));
+    assert!(all.iter().any(|(command, _)| *command == "/model"));
     assert!(all.iter().any(|(command, _)| *command == "/usage"));
 }
 
@@ -2014,7 +1955,7 @@ fn hub_card(id: &str, context: usize, input: f64, output: f64) -> crate::model_i
 }
 
 #[test]
-fn the_model_hub_renders_both_columns_in_one_box() {
+fn the_model_hub_renders_unified_pills_and_filters_live() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
     app.catalogs.insert(
         "test".to_owned(),
@@ -2023,35 +1964,18 @@ fn the_model_hub_renders_both_columns_in_one_box() {
             hub_card("openai/gpt-5", 400_000, 1.25, 10.0),
         ]),
     );
-    app.open_provider_models("test");
+    app.open_model_hub();
     let rendered = render(&mut app, 110, 24);
 
-    assert!(rendered.contains("PROFILES"), "{rendered}");
-    // Sidebar and body are both live, and the sidebar marks the provider the
-    // session runs on, with its model count.
-    assert!(rendered.contains("profiles"), "{rendered}");
-    assert!(rendered.contains("[x] Test"), "{rendered}");
-    assert!(rendered.contains("+ add provider"), "{rendered}");
-    assert!(rendered.contains("anthropic/"), "{rendered}");
+    assert!(rendered.contains("MODELS"), "{rendered}");
+    assert!(rendered.contains("[All]"), "{rendered}");
+    assert!(rendered.contains("Test (2)"), "{rendered}");
     assert!(rendered.contains("claude-sonnet-4.5"), "{rendered}");
-    // The metric columns carry what the catalog reported.
     assert!(rendered.contains("200k ctx"), "{rendered}");
     assert!(rendered.contains("$3/15"), "{rendered}");
     assert!(rendered.contains("400k ctx"), "{rendered}");
-    // One box: the column rule is joined into the border, not floating.
-    assert!(rendered.contains('┬'), "top junction missing:\n{rendered}");
-    assert!(rendered.contains('┴'), "bottom junction missing:\n{rendered}");
 
-    // On a terminal too narrow to carry two columns the sidebar drops and
-    // the list keeps the whole width, rather than squeezing to nothing.
-    let narrow = TestBackend::new(46, 18);
-    let mut narrow_terminal = Terminal::new(narrow).unwrap();
-    narrow_terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-    let rendered = buffer_text(narrow_terminal.backend().buffer(), 46, 18);
-    assert!(rendered.contains("claude-sonnet"), "{rendered}");
-    assert!(!rendered.contains('┬'), "no split at this width:\n{rendered}");
-
-    // Typing filters rather than navigating — the list is searched, not walked.
+    // Typing filters live across all providers.
     for ch in "gpt".chars() {
         press(&mut app, KeyCode::Char(ch));
     }
@@ -2068,26 +1992,24 @@ fn picking_a_model_for_a_role_assigns_it_without_switching() {
         "test".to_owned(),
         crate::model_hub::Catalog::Ready(vec![hub_card("openai/gpt-5", 400_000, 1.25, 10.0)]),
     );
-    // The aux row in /config opens the hub with the role in hand.
     app.open_config_tab(0);
     app.cycle_config_value(ConfigKey::AuxModel).unwrap();
     let hub = app.model_hub.as_ref().expect("the hub");
     assert_eq!(hub.pick, Pick::Assign("aux".to_owned()));
-    assert_eq!(hub.scoped_provider(), Some("test"));
 
-    // Enter on a model assigns it, and the config panel is back.
+    for ch in "gpt".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
     press(&mut app, KeyCode::Enter);
     assert!(app.model_hub.is_none());
     assert!(app.config_panel.is_some());
-    let profile = &app.settings.profiles["test"];
-    assert_eq!(profile.role_model("aux"), Some("test/openai/gpt-5"));
-    // The main model is untouched: assigning a role is not switching.
-    assert_eq!(profile.model, "test/test-model");
+    assert_eq!(app.settings.role_model("aux"), Some("test/openai/gpt-5"));
+    assert_eq!(app.settings.model, "test/test-model");
     assert_eq!(app.config.roles.aux.as_ref().map(|target| target.reference()).as_deref(), Some("test/openai/gpt-5"));
 }
 
 #[test]
-fn choosing_the_profiles_model_from_config_replaces_it_in_place() {
+fn choosing_the_model_from_config_switches_live() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
     app.catalogs.insert(
         "test".to_owned(),
@@ -2095,10 +2017,12 @@ fn choosing_the_profiles_model_from_config_replaces_it_in_place() {
     );
     app.open_config_tab(0);
     app.cycle_config_value(ConfigKey::Model).unwrap();
+    for ch in "gpt".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.settings.profiles["test"].model, "test/openai/gpt-5");
+    assert_eq!(app.settings.model, "test/openai/gpt-5");
     assert_eq!(app.config.model, "openai/gpt-5", "and it is applied live");
-    assert_eq!(app.settings.profiles.len(), 1, "no new profile");
 }
 
 #[test]
@@ -2163,11 +2087,7 @@ fn escape_backs_out_one_layer_at_a_time() {
         "the filter clears before the surface does"
     );
     handle_key(&mut app, escape());
-    assert_eq!(
-        app.model_hub.as_ref().map(|hub| hub.pane),
-        Some(crate::model_hub::Pane::Sidebar),
-        "then to the sidebar"
-    );
+    assert!(app.model_hub.is_none(), "second escape closes the picker");
     handle_key(&mut app, escape());
     assert!(app.model_hub.is_none(), "and then it closes");
 }
@@ -2201,13 +2121,13 @@ async fn exit_command_quits() {
 #[test]
 fn completion_popup_navigates_and_inserts_the_highlighted_row() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    for ch in "/pro".chars() {
+    for ch in "/mo".chars() {
         let before = app.input.text();
         press(&mut app, KeyCode::Char(ch));
         app.sync_completion(&before);
     }
     let (items, _) = app.visible_completion().expect("command completion");
-    assert!(items.len() > 1, "expected /profile and /providers");
+    assert!(items.len() > 1, "expected /model and /mode");
     assert_eq!(app.completion_index, 0);
 
     // Down moves the highlight rather than reaching for prompt history.
@@ -2215,7 +2135,7 @@ fn completion_popup_navigates_and_inserts_the_highlighted_row() {
     press(&mut app, KeyCode::Down);
     app.sync_completion(&before);
     assert_eq!(app.completion_index, 1);
-    assert_eq!(app.input.text(), "/pro", "navigation must not edit the draft");
+    assert_eq!(app.input.text(), "/mo", "navigation must not edit the draft");
 
     // Enter inserts what is highlighted, not the first match.
     let before = app.input.text();
@@ -2437,7 +2357,7 @@ fn a_press_that_never_moved_is_still_a_click() {
 #[test]
 fn clicking_a_suggestion_inserts_it() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
-    app.input.insert_str("/pro");
+    app.input.insert_str("/mo");
     app.sync_completion("");
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -3203,12 +3123,11 @@ fn test_app(base_url: &str) -> (TempDir, App) {
     std::fs::create_dir(&workspace).unwrap();
     let workspace = workspace.canonicalize().unwrap();
     let paths = AbacusPaths::under(directory.path().join("home"));
-    let mut settings = Settings { default_profile: "test".into(), ..Settings::default() };
+    let mut settings = Settings { model: "test/test-model".into(), ..Settings::default() };
     let provider = ProviderConfig { name: "Test".into(), base_url: base_url.into(), ..Default::default() };
     settings.providers.insert("test".into(), provider.clone());
-    settings.profiles.insert("test".into(), Profile::for_model("test/test-model"));
     let config = Config {
-        profile: "test".into(),
+        profile: "test/test-model".into(),
         max_steps: 8,
         no_session: true,
         connection: crate::providers::Connection::resolve("test", &provider, &Credentials::default()),
@@ -3221,7 +3140,7 @@ fn test_app(base_url: &str) -> (TempDir, App) {
 
 /// A closed config panel's fields, for a test to open one with.
 fn panel() -> ConfigPanel {
-    ConfigPanel { tab: 0, selected: 0, editing: None, provider: None, confirm_remove: false }
+    ConfigPanel { tab: 0, selected: 0, editing: None, provider: None, show_advanced: false, confirm_remove: false }
 }
 
 /// Shift+Tab.

@@ -191,7 +191,7 @@ async fn list_models(paths: &AbacusPaths, only: Option<&str>, refresh: bool, jso
     {
         anyhow::bail!("no provider named `{only}`; `abacus providers` lists them");
     }
-    let active = settings.active_profile().map(|profile| profile.model.clone()).unwrap_or_default();
+    let active = settings.model.clone();
     let mut rows = Vec::new();
     for (id, provider) in settings.providers.iter().filter(|(id, _)| only.is_none_or(|only| only == id.as_str())) {
         let connection = abacus_agent::providers::Connection::resolve(id, provider, &credentials);
@@ -204,11 +204,14 @@ async fn list_models(paths: &AbacusPaths, only: Option<&str>, refresh: bool, jso
         let models: Vec<_> = rows
             .iter()
             .map(|(provider, card)| {
+                let reference = abacus_agent::providers::join_ref(provider, &card.id);
                 json!({
-                    "id": abacus_agent::providers::join_ref(provider, &card.id),
+                    "id": reference,
                     "provider": provider,
                     "model": card.id,
                     "name": card.name,
+                    "active": reference == active,
+                    "favorite": settings.is_favorite(&reference),
                     "contextLength": card.context_length,
                     "maxOutputTokens": card.max_output_tokens,
                     "inputCost": card.input_cost,
@@ -216,15 +219,17 @@ async fn list_models(paths: &AbacusPaths, only: Option<&str>, refresh: bool, jso
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string(&json!({"models": models}))?);
+        println!("{}", serde_json::to_string(&json!({"models": models, "active": active}))?);
         return Ok(());
     }
     for (provider, card) in &rows {
         let reference = abacus_agent::providers::join_ref(provider, &card.id);
         let facts = [card.context_label(), card.cost_label()].into_iter().filter(|fact| !fact.is_empty());
+        let star = if settings.is_favorite(&reference) { "★" } else { " " };
         println!(
-            "{} {reference}  {}",
+            "{}{} {reference}  {}",
             if reference == active { "*" } else { " " },
+            star,
             facts.collect::<Vec<_>>().join("  ")
         );
     }
@@ -247,7 +252,7 @@ fn list_providers(paths: &AbacusPaths, json: bool) -> Result<()> {
                     "baseUrl": provider.base_url,
                     "protocol": provider.protocol,
                     "key": provider.key_status(id, &credentials).label(),
-                    "profiles": settings.profiles_on(id),
+                    "active": settings.active_provider() == Some(id.as_str()),
                 })
             })
             .collect();
@@ -270,38 +275,45 @@ fn list_providers(paths: &AbacusPaths, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `abacus profiles`: what `--profile` and `/profile` can switch to.
+/// Deprecated alias for listing saved/recent/favorite models.
 fn list_profiles(paths: &AbacusPaths, json: bool) -> Result<()> {
     let settings = Settings::load(paths)?;
+    let mut saved: Vec<String> = Vec::new();
+    if !settings.model.is_empty() {
+        saved.push(settings.model.clone());
+    }
+    for item in settings.favorites.iter().chain(settings.recent_models.iter()) {
+        if !saved.contains(item) {
+            saved.push(item.clone());
+        }
+    }
     if json {
-        let profiles: Vec<_> = settings
-            .profiles
+        let profiles: Vec<_> = saved
             .iter()
-            .map(|(name, profile)| {
+            .map(|reference| {
+                let overrides = settings.model_settings(reference);
                 json!({
-                    "name": name,
-                    "model": profile.model,
-                    "active": *name == settings.default_profile,
-                    "contextWindow": profile.context_window,
-                    "maxOutputTokens": profile.max_output_tokens,
-                    "reasoningEffort": profile.reasoning_effort,
+                    "name": reference,
+                    "model": reference,
+                    "active": *reference == settings.model,
+                    "favorite": settings.is_favorite(reference),
+                    "contextWindow": overrides.context_window,
+                    "maxOutputTokens": overrides.max_output_tokens,
+                    "reasoningEffort": overrides.reasoning_effort.or(settings.effort),
                 })
             })
             .collect();
         println!("{}", serde_json::to_string(&json!({"profiles": profiles}))?);
         return Ok(());
     }
-    if settings.profiles.is_empty() {
-        println!("No profiles yet. `abacus setup` makes one.");
+    if saved.is_empty() {
+        println!("No model configured yet. `abacus setup` connects a provider.");
         return Ok(());
     }
-    for (name, profile) in &settings.profiles {
-        let marker = if *name == settings.default_profile { "*" } else { " " };
-        if *name == profile.model {
-            println!("{marker} {name}");
-        } else {
-            println!("{marker} {name}  ({})", profile.model);
-        }
+    for reference in &saved {
+        let marker = if *reference == settings.model { "*" } else { " " };
+        let star = if settings.is_favorite(reference) { "★" } else { " " };
+        println!("{marker}{star} {reference}");
     }
     Ok(())
 }
@@ -652,7 +664,6 @@ async fn doctor(config: &Config, settings: &Settings) -> Result<()> {
     );
 
     console::section(i18n::t(Key::DoctorSectionProvider));
-    console::field(i18n::t(Key::DoctorFieldProfile), &config.profile);
     console::field(i18n::t(Key::DoctorFieldModel), &config.model_ref());
     console::field(i18n::t(Key::DoctorFieldProvider), &config.connection.name);
     console::field(i18n::t(Key::DoctorFieldEndpoint), &config.connection.request_url());
@@ -739,9 +750,7 @@ async fn doctor(config: &Config, settings: &Settings) -> Result<()> {
     record(
         Health::Pass,
         i18n::t(Key::DoctorCheckProviders),
-        &i18n::t(Key::DoctorProvidersDetail)
-            .replacen("{}", &i18n::count(settings.providers.len(), Key::WordProvider, Key::WordProviders), 1)
-            .replacen("{}", &i18n::count(settings.profiles.len(), Key::WordProfile, Key::WordProfiles), 1),
+        &i18n::count(settings.providers.len(), Key::WordProvider, Key::WordProviders),
     );
     let store = SessionStore::new(&config.paths, config.workspace.clone());
     match store.list().context("could not inspect sessions") {

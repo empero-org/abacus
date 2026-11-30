@@ -14,10 +14,12 @@ use crate::model_info::ModelLimits;
 use crate::providers::{Connection, ProviderConfig, join_ref, split_ref};
 use crate::tool_format::ToolFormat;
 
-/// Version 3 replaced per-endpoint profiles with providers (connections) and
-/// profiles (a `provider/model` and how to run it). [`Settings::load`]
-/// migrates older files in place, keeping a copy of the original.
-pub const SETTINGS_VERSION: u32 = 3;
+/// Version 4 is model-first: providers (API connections) and models
+/// (`provider/model`), with optional per-model overrides, favorites, recents,
+/// and global background roles — removing the extra Profile layer.
+/// [`Settings::load`] migrates older files in place, keeping a copy of the
+/// original.
+pub const SETTINGS_VERSION: u32 = 4;
 
 /// clap value parser that tolerates `k`/`m` suffixes (e.g. `128k`, `1m`).
 fn parse_token_arg(input: &str) -> Result<usize, String> {
@@ -44,11 +46,11 @@ pub struct Cli {
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
 
-    /// Profile to run, by name (see `abacus profiles`)
-    #[arg(long)]
+    /// Deprecated alias for `--model` (kept for older scripts and cron jobs)
+    #[arg(long, hide = true)]
     pub profile: Option<String>,
 
-    /// Model for this run: `provider/model`, or a model id on the profile's own provider
+    /// Model for this run: `provider/model`, or a model id on the active provider
     #[arg(short = 'm', long, env = "ABACUS_MODEL")]
     pub model: Option<String>,
 
@@ -153,7 +155,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the profiles, the active one marked
+    /// Deprecated alias for `abacus models`
+    #[command(hide = true)]
     Profiles {
         /// Print JSON, for a front end
         #[arg(long)]
@@ -508,23 +511,24 @@ impl Config {
             return Ok(config);
         }
 
-        let name = cli.profile.clone().unwrap_or_else(|| settings.default_profile.clone());
-        let profile = settings.profiles.get(&name).with_context(|| {
-            if settings.profiles.is_empty() {
-                "no profile configured yet; run `abacus setup`".to_owned()
-            } else {
-                format!(
-                    "no profile named `{name}` (there is {}); `abacus profiles` lists them",
-                    settings.profiles.keys().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")
-                )
+        let requested = cli
+            .model
+            .as_deref()
+            .or(cli.profile.as_deref())
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        let reference = match requested {
+            Some(model) => settings.qualify(model),
+            None => {
+                if settings.model.trim().is_empty() {
+                    bail!("no model configured yet; run `abacus setup`");
+                }
+                settings.model.clone()
             }
-        })?;
-        let reference = match cli.model.as_deref().map(str::trim).filter(|model| !model.is_empty()) {
-            Some(model) => settings.qualify(model, profile),
-            None => profile.model.clone(),
         };
         let target = settings.target(&reference, credentials)?;
-        config.profile = name;
+        let overrides = settings.model_settings(&reference);
+        config.profile = reference.clone();
         config.connection = target.connection;
         if let Some(key) = cli.api_key.clone() {
             config.connection.api_key = Some(key);
@@ -534,13 +538,13 @@ impl Config {
         }
         config.model_limits = ModelLimits::resolve_from_name(
             &target.model,
-            cli.context_window.or(profile.context_window),
-            cli.max_output_tokens.or(profile.max_output_tokens),
+            cli.context_window.or(overrides.context_window),
+            cli.max_output_tokens.or(overrides.max_output_tokens),
         );
         config.tool_format =
-            cli.tool_format.or_else(|| profile.tool_format.as_deref().and_then(ToolFormat::parse)).unwrap_or_default();
+            cli.tool_format.or_else(|| overrides.tool_format.as_deref().and_then(ToolFormat::parse)).unwrap_or_default();
         config.model = target.model;
-        config.apply_profile(settings, profile, credentials);
+        config.apply_model_settings(settings, &reference, credentials);
         Ok(config)
     }
 
@@ -576,17 +580,17 @@ impl Config {
         crate::compaction::marks(&budget, self.compacts_when_idle())
     }
 
-    /// Point this configuration at another profile, the way `/profile` and
-    /// the desktop's profile picker switch mid-session. Limits come from the
-    /// profile, then from the provider's cached model list.
-    pub fn use_profile(&mut self, settings: &Settings, credentials: &Credentials, name: &str) -> Result<()> {
-        let profile = settings.profiles.get(name).with_context(|| format!("no profile named `{name}`"))?;
-        let target = settings.target(&profile.model, credentials)?;
-        self.profile = name.to_owned();
+    /// Point this configuration at another model (`provider/model`), the way
+    /// `/model` and the desktop's model picker switch mid-session. Limits come
+    /// from per-model overrides, then from the provider's cached model list.
+    pub fn use_model(&mut self, settings: &Settings, credentials: &Credentials, reference: &str) -> Result<()> {
+        let target = settings.target(reference, credentials)?;
+        let overrides = settings.model_settings(reference);
+        self.profile = reference.to_owned();
         self.connection = target.connection;
         self.model = target.model;
         self.model_limits =
-            ModelLimits::resolve_from_name(&self.model, profile.context_window, profile.max_output_tokens);
+            ModelLimits::resolve_from_name(&self.model, overrides.context_window, overrides.max_output_tokens);
         if self.model_limits.source != crate::model_info::LimitSource::Override
             && let Some(card) = crate::providers::cached_catalog(&self.paths, &self.connection.provider)
                 .and_then(|catalog| catalog.card(&self.model).cloned())
@@ -594,19 +598,20 @@ impl Config {
         {
             self.model_limits.apply_detected(context, card.max_output_tokens);
         }
-        self.tool_format = profile.tool_format.as_deref().and_then(ToolFormat::parse).unwrap_or_default();
-        self.apply_profile(settings, profile, credentials);
+        self.tool_format = overrides.tool_format.as_deref().and_then(ToolFormat::parse).unwrap_or_default();
+        self.apply_model_settings(settings, reference, credentials);
         Ok(())
     }
 
-    /// What a profile sets beyond its model: effort, routing, and the models
-    /// its background jobs run on.
-    pub fn apply_profile(&mut self, settings: &Settings, profile: &Profile, credentials: &Credentials) {
-        self.reasoning_effort = profile.reasoning_effort;
-        self.routing = Routing { order: profile.upstreams.clone(), allow_fallbacks: profile.allow_fallbacks };
+    /// Apply reasoning effort, OpenRouter routing, and background role targets
+    /// for `reference`.
+    pub fn apply_model_settings(&mut self, settings: &Settings, reference: &str, credentials: &Credentials) {
+        let overrides = settings.model_settings(reference);
+        self.reasoning_effort = overrides.reasoning_effort.or(settings.effort);
+        self.routing = Routing { order: overrides.upstreams, allow_fallbacks: overrides.allow_fallbacks };
         // A role naming a provider that is gone falls back to the main model
         // rather than stopping the session from opening at all.
-        let role = |id: &str| profile.role_model(id).and_then(|reference| settings.target(reference, credentials).ok());
+        let role = |id: &str| settings.role_model(id).and_then(|r| settings.target(r, credentials).ok());
         self.roles = RoleTargets {
             aux: role("aux"),
             subagent: role("subagent"),
@@ -673,16 +678,35 @@ impl Permission {
     }
 }
 
+/// Maximum number of recently used models remembered in `recent_models`.
+pub const MAX_RECENT_MODELS: usize = 8;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
-    /// The profile a new session runs, by name.
-    pub default_profile: String,
+    /// The active/default model, written `provider/model`.
+    #[serde(default)]
+    pub model: String,
+    /// Default reasoning effort across models (a per-model override in
+    /// `models` wins when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    /// Models for background jobs (`aux`, `subagent`, `compaction`, `review`),
+    /// each `provider/model`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, String>,
+    /// Pinned favorite models (`provider/model`), shown at the top of `/model`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
+    /// Most-recently-used models (`provider/model`), newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_models: Vec<String>,
     /// The API connections, by id. Model references name them.
     pub providers: BTreeMap<String, ProviderConfig>,
-    /// The profiles, by name: a `provider/model` and how to run it.
-    pub profiles: BTreeMap<String, Profile>,
+    /// Optional per-model overrides, keyed by `provider/model`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelSettings>,
     pub ui: UiSettings,
     pub agent: AgentSettings,
     pub skills: DiscoverySettings,
@@ -702,9 +726,13 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
-            default_profile: String::new(),
+            model: String::new(),
+            effort: None,
+            roles: BTreeMap::new(),
+            favorites: Vec::new(),
+            recent_models: Vec::new(),
             providers: BTreeMap::new(),
-            profiles: BTreeMap::new(),
+            models: BTreeMap::new(),
             ui: UiSettings::default(),
             agent: AgentSettings::default(),
             skills: DiscoverySettings::default(),
@@ -720,13 +748,11 @@ impl Default for Settings {
     }
 }
 
-/// A profile: a model, and the settings to run it with. Its name is the key
-/// it is stored under; new ones are named after their model.
+/// Optional per-model overrides, stored under `[models."provider/model"]` only
+/// when something differs from the defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Profile {
-    /// `provider/model`.
-    pub model: String,
+pub struct ModelSettings {
     /// Context window in tokens. Unset means detect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
@@ -734,64 +760,67 @@ pub struct Profile {
     /// it to the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<usize>,
-    /// How hard the model should think. Unset leaves it to the provider.
+    /// How hard the model should think. Unset falls back to `Settings::effort`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// How to read tool calls a model writes as text (`auto`, `none`,
     /// `hermes`, …). Unset means `auto`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_format: Option<String>,
-    /// OpenRouter upstreams to route to, most preferred first, spelled as
-    /// OpenRouter reports them (`Together`, `deepinfra/fp8`). One model is
-    /// served by several suppliers that differ in context length,
-    /// quantization and speed; pinning is how you stop landing on whichever
-    /// is cheapest today. Ignored by every other provider.
+    /// OpenRouter upstreams to route to, most preferred first. Ignored by
+    /// every other provider.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub upstreams: Vec<String>,
     /// Whether an upstream outside `upstreams` may serve a request none of
     /// them can. False makes the pin strict.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub allow_fallbacks: bool,
-    /// Models for the jobs beyond the conversation, each `provider/model`:
-    /// `aux`, `subagent`, `compaction`, `review` — see [`crate::roles`].
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub roles: BTreeMap<String, String>,
 }
 
-impl Default for Profile {
+impl Default for ModelSettings {
     fn default() -> Self {
         Self {
-            model: String::new(),
             context_window: None,
             max_output_tokens: None,
             reasoning_effort: None,
             tool_format: None,
             upstreams: Vec::new(),
             allow_fallbacks: true,
-            roles: BTreeMap::new(),
         }
     }
 }
 
-impl Profile {
-    pub fn for_model(reference: &str) -> Self {
-        Self { model: reference.to_owned(), ..Self::default() }
+impl ModelSettings {
+    /// Whether every override is at its default, so the entry can be dropped.
+    pub fn is_empty(&self) -> bool {
+        self.context_window.is_none()
+            && self.max_output_tokens.is_none()
+            && self.reasoning_effort.is_none()
+            && self.tool_format.as_deref().is_none_or(|f| f.trim().is_empty() || f == "auto")
+            && self.upstreams.is_empty()
+            && self.allow_fallbacks
     }
 
-    /// The provider id this profile's model is on.
-    pub fn provider(&self) -> &str {
-        split_ref(&self.model).map_or("", |(provider, _)| provider)
+    /// Short human-readable summary of non-default overrides (`1m ctx · high`).
+    pub fn summary(&self) -> String {
+        let mut facts = Vec::new();
+        if let Some(context) = self.context_window {
+            facts.push(format!("{} ctx", crate::model_info::compact_count(context)));
+        }
+        if let Some(output) = self.max_output_tokens {
+            facts.push(format!("{} out", crate::model_info::compact_count(output)));
+        }
+        if let Some(effort) = self.reasoning_effort {
+            facts.push(effort.label().to_owned());
+        }
+        if let Some(fmt) = self.tool_format.as_deref().filter(|f| !f.is_empty() && *f != "auto") {
+            facts.push(fmt.to_owned());
+        }
+        if !self.upstreams.is_empty() {
+            facts.push(format!("{} upstream(s)", self.upstreams.len()));
+        }
+        facts.join(" · ")
     }
-}
-
-/// Profile names are free text — they are what pickers show — but one line,
-/// and not so long a picker cannot show it.
-pub fn validate_profile_name(name: &str) -> Result<&str> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
-        bail!("a profile name is 1–80 characters on one line");
-    }
-    Ok(name)
 }
 
 fn is_true(value: &bool) -> bool {
@@ -871,8 +900,11 @@ impl Settings {
         let mut credentials = None;
         if migrated {
             let mut loaded = Credentials::load(paths).unwrap_or_default();
-            if migrate_v2(&mut table, &mut loaded, paths) {
+            if version < 3 && migrate_v2(&mut table, &mut loaded, paths) {
                 credentials = Some(loaded);
+            }
+            if version < 4 {
+                migrate_v3(&mut table);
             }
         }
         let mut settings: Self = toml::Value::Table(table)
@@ -898,24 +930,79 @@ impl Settings {
         atomic_write(&paths.config_file, content.as_bytes(), false)
     }
 
-    /// Whether the default profile exists and so does its provider.
+    /// Whether an active model is set and its provider is configured.
     pub fn is_configured(&self) -> bool {
-        self.profiles.get(&self.default_profile).is_some_and(|profile| self.providers.contains_key(profile.provider()))
+        self.active_provider().is_some_and(|provider| self.providers.contains_key(provider))
     }
 
-    pub fn active_profile(&self) -> Option<&Profile> {
-        self.profiles.get(&self.default_profile)
+    /// The provider id of `self.model`, if set.
+    pub fn active_provider(&self) -> Option<&str> {
+        split_ref(&self.model).map(|(provider, _)| provider)
+    }
+
+    /// Per-model overrides for `reference`, or defaults if none are stored.
+    pub fn model_settings(&self, reference: &str) -> ModelSettings {
+        self.models.get(reference).cloned().unwrap_or_default()
+    }
+
+    /// Edit per-model overrides for `reference`, pruning the entry when every
+    /// field returns to its default.
+    pub fn update_model_settings(&mut self, reference: &str, update: impl FnOnce(&mut ModelSettings)) {
+        if reference.trim().is_empty() {
+            return;
+        }
+        let mut entry = self.models.get(reference).cloned().unwrap_or_default();
+        update(&mut entry);
+        if entry.is_empty() {
+            self.models.remove(reference);
+        } else {
+            self.models.insert(reference.to_owned(), entry);
+        }
+    }
+
+    /// Switch the default model to `reference` and record it at the front of
+    /// `recent_models`.
+    pub fn select_model(&mut self, reference: &str) {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            return;
+        }
+        self.model = reference.to_owned();
+        self.recent_models.retain(|item| item != reference);
+        self.recent_models.insert(0, reference.to_owned());
+        self.recent_models.truncate(MAX_RECENT_MODELS);
+    }
+
+    /// Whether `reference` is pinned as a favorite.
+    pub fn is_favorite(&self, reference: &str) -> bool {
+        self.favorites.iter().any(|item| item == reference)
+    }
+
+    /// Pin or unpin `reference`, returning its new favorite state.
+    pub fn toggle_favorite(&mut self, reference: &str) -> bool {
+        if let Some(pos) = self.favorites.iter().position(|item| item == reference) {
+            self.favorites.remove(pos);
+            false
+        } else {
+            self.favorites.push(reference.to_owned());
+            true
+        }
     }
 
     /// `model` as a reference: as it is when its first segment names a
-    /// provider, otherwise a model on `profile`'s own provider. So
-    /// `openrouter/openai/gpt-6` and, on an OpenRouter profile, `openai/gpt-6`
-    /// both mean the same model.
-    pub fn qualify(&self, model: &str, profile: &Profile) -> String {
+    /// configured provider, otherwise qualified with the active provider (or
+    /// the sole configured provider).
+    pub fn qualify(&self, model: &str) -> String {
         let model = model.trim();
         match split_ref(model) {
             Some((provider, _)) if self.providers.contains_key(provider) => model.to_owned(),
-            _ => join_ref(profile.provider(), model),
+            _ => {
+                let fallback = self
+                    .active_provider()
+                    .or_else(|| (self.providers.len() == 1).then(|| self.providers.keys().next().map(String::as_str)).flatten())
+                    .unwrap_or("");
+                if fallback.is_empty() { model.to_owned() } else { join_ref(fallback, model) }
+            }
         }
     }
 
@@ -929,83 +1016,143 @@ impl Settings {
         Ok(Target { connection: Connection::resolve(provider, config, credentials), model: model.to_owned() })
     }
 
-    /// The profile that runs exactly `reference`, if one does.
-    pub fn profile_for(&self, reference: &str) -> Option<&str> {
-        self.profiles.iter().find(|(_, profile)| profile.model == reference).map(|(name, _)| name.as_str())
-    }
-
-    /// The names of the profiles on `provider`.
-    pub fn profiles_on(&self, provider: &str) -> Vec<String> {
-        self.profiles
-            .iter()
-            .filter(|(_, profile)| profile.provider() == provider)
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    /// `base`, or `base (2)`, `base (3)`… — the first no profile has.
-    pub fn unused_profile_name(&self, base: &str) -> String {
-        std::iter::once(base.to_owned())
-            .chain((2..).map(|suffix| format!("{base} ({suffix})")))
-            .find(|candidate| !self.profiles.contains_key(candidate))
-            .expect("an unused suffix exists")
-    }
-
-    /// Add a profile for `reference` with every setting at its default, named
-    /// after the model, and return its name.
-    pub fn add_profile(&mut self, reference: &str) -> String {
-        let name = self.unused_profile_name(reference);
-        self.profiles.insert(name.clone(), Profile::for_model(reference));
-        name
-    }
-
-    pub fn rename_profile(&mut self, from: &str, to: &str) -> Result<String> {
-        let to = validate_profile_name(to)?.to_owned();
-        if to == from {
-            return Ok(to);
-        }
-        if self.profiles.contains_key(&to) {
-            bail!("a profile named `{to}` already exists");
-        }
-        let profile = self.profiles.remove(from).with_context(|| format!("no profile named `{from}`"))?;
-        self.profiles.insert(to.clone(), profile);
-        if self.default_profile == from {
-            self.default_profile = to.clone();
-        }
-        Ok(to)
-    }
-
-    /// Remove a profile. The last one stays: a session needs something to run.
-    pub fn remove_profile(&mut self, name: &str) -> Result<()> {
-        if !self.profiles.contains_key(name) {
-            bail!("no profile named `{name}`");
-        }
-        if self.profiles.len() == 1 {
-            bail!("that is the only profile; add another before removing it");
-        }
-        self.profiles.remove(name);
-        if self.default_profile == name {
-            self.default_profile = self.profiles.keys().next().cloned().unwrap_or_default();
-        }
-        Ok(())
-    }
-
-    /// Remove a provider and every profile on it, returning those profiles.
-    /// Roles that pointed at it fall back to their profile's model.
+    /// Remove a provider and drop references to its models from favorites,
+    /// recents, overrides, and roles. If the active model was on this
+    /// provider, moves `self.model` to another saved model when one exists.
     pub fn remove_provider(&mut self, id: &str) -> Vec<String> {
         self.providers.remove(id);
-        let removed = self.profiles_on(id);
-        for name in &removed {
-            self.profiles.remove(name);
+        let on_provider = |reference: &str| split_ref(reference).is_some_and(|(provider, _)| provider == id);
+        let mut removed = Vec::new();
+        if on_provider(&self.model) {
+            removed.push(self.model.clone());
         }
-        for profile in self.profiles.values_mut() {
-            profile.roles.retain(|_, reference| split_ref(reference).is_none_or(|(provider, _)| provider != id));
+        for item in &self.favorites {
+            if on_provider(item) && !removed.contains(item) {
+                removed.push(item.clone());
+            }
         }
-        if !self.profiles.contains_key(&self.default_profile) {
-            self.default_profile = self.profiles.keys().next().cloned().unwrap_or_default();
+        for item in &self.recent_models {
+            if on_provider(item) && !removed.contains(item) {
+                removed.push(item.clone());
+            }
+        }
+        for item in self.models.keys() {
+            if on_provider(item) && !removed.contains(item) {
+                removed.push(item.clone());
+            }
+        }
+        self.favorites.retain(|item| !on_provider(item));
+        self.recent_models.retain(|item| !on_provider(item));
+        self.models.retain(|item, _| !on_provider(item));
+        self.roles.retain(|_, reference| !on_provider(reference));
+        if on_provider(&self.model) {
+            self.model = self
+                .favorites
+                .first()
+                .or_else(|| self.recent_models.first())
+                .or_else(|| self.models.keys().next())
+                .cloned()
+                .unwrap_or_default();
         }
         removed
     }
+}
+
+/// Legacy v3 profile shape, used only when migrating v2/v3 configs to v4.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct LegacyProfile {
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_format: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    upstreams: Vec<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    allow_fallbacks: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    roles: BTreeMap<String, String>,
+}
+
+/// Move a version 3 settings table (providers + profiles) to version 4
+/// (model-first: `model`, `roles`, `favorites`, `recent_models`, `models`).
+fn migrate_v3(table: &mut toml::Table) {
+    let default_profile =
+        table.remove("default_profile").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let Some(profiles_val) = table.remove("profiles") else {
+        table.insert("version".to_owned(), toml::Value::Integer(i64::from(SETTINGS_VERSION)));
+        return;
+    };
+    let profiles: BTreeMap<String, LegacyProfile> = profiles_val.try_into().unwrap_or_default();
+    let active = profiles
+        .get(&default_profile)
+        .or_else(|| profiles.values().next())
+        .cloned();
+
+    let mut favorites: Vec<String> = Vec::new();
+    let mut recent: Vec<String> = Vec::new();
+    let mut models: BTreeMap<String, ModelSettings> = BTreeMap::new();
+
+    if let Some(active) = &active {
+        if !active.model.trim().is_empty() {
+            table.insert("model".to_owned(), toml::Value::String(active.model.clone()));
+            recent.push(active.model.clone());
+        }
+        if !active.roles.is_empty()
+            && let Ok(roles_val) = toml::Value::try_from(&active.roles)
+        {
+            table.insert("roles".to_owned(), roles_val);
+        }
+    }
+
+    for (name, profile) in &profiles {
+        let reference = profile.model.trim();
+        if reference.is_empty() {
+            continue;
+        }
+        let overrides = ModelSettings {
+            context_window: profile.context_window,
+            max_output_tokens: profile.max_output_tokens,
+            reasoning_effort: profile.reasoning_effort,
+            tool_format: profile.tool_format.clone(),
+            upstreams: profile.upstreams.clone(),
+            allow_fallbacks: profile.allow_fallbacks,
+        };
+        if !overrides.is_empty() {
+            models.entry(reference.to_owned()).or_insert(overrides);
+        }
+        // Profiles the user explicitly kept or named become pinned favorites.
+        if (name != reference || profiles.len() > 1) && !favorites.iter().any(|item| item == reference) {
+            favorites.push(reference.to_owned());
+        }
+        if !recent.iter().any(|item| item == reference) && recent.len() < MAX_RECENT_MODELS {
+            recent.push(reference.to_owned());
+        }
+    }
+
+    if !favorites.is_empty() {
+        table.insert(
+            "favorites".to_owned(),
+            toml::Value::Array(favorites.into_iter().map(toml::Value::String).collect()),
+        );
+    }
+    if !recent.is_empty() {
+        table.insert(
+            "recent_models".to_owned(),
+            toml::Value::Array(recent.into_iter().map(toml::Value::String).collect()),
+        );
+    }
+    if !models.is_empty()
+        && let Ok(models_val) = toml::Value::try_from(&models)
+    {
+        table.insert("models".to_owned(), models_val);
+    }
+    table.insert("version".to_owned(), toml::Value::Integer(i64::from(SETTINGS_VERSION)));
 }
 
 /// Move a version 1 or 2 settings table to version 3, in place.
@@ -1054,7 +1201,7 @@ fn migrate_v2(table: &mut toml::Table, credentials: &mut Credentials, paths: &Ab
     }
 
     let mut providers: BTreeMap<String, ProviderConfig> = BTreeMap::new();
-    let mut profiles: BTreeMap<String, Profile> = BTreeMap::new();
+    let mut profiles: BTreeMap<String, LegacyProfile> = BTreeMap::new();
     let mut credentials_changed = false;
     for (old_id, old) in old {
         let name = if old.name.trim().is_empty() { old_id.clone() } else { old.name.clone() };
@@ -1123,7 +1270,7 @@ fn migrate_v2(table: &mut toml::Table, credentials: &mut Credentials, paths: &Ab
         }
         profiles.insert(
             old_id,
-            Profile {
+            LegacyProfile {
                 model: qualify(&model),
                 context_window: old.context_window.or(leftover_context),
                 max_output_tokens: old.max_output_tokens.or(leftover_output),
@@ -1872,25 +2019,25 @@ mod tests {
         assert_eq!(Permission::default(), Permission::Auto, "AUTO is the default");
     }
 
-    /// Two providers and three profiles, the way setup and the pickers leave
-    /// them.
+    /// Two providers, an active model with overrides, and a recent model.
     fn settings() -> Settings {
-        let mut settings = Settings { default_profile: "kojo".into(), ..Settings::default() };
+        let mut settings = Settings { model: "kojo/kojo".into(), ..Settings::default() };
         settings
             .providers
             .insert("kojo".into(), ProviderConfig::from_preset(crate::providers::preset("kojo").unwrap()));
         settings
             .providers
             .insert("llama".into(), ProviderConfig::from_preset(crate::providers::preset("llama").unwrap()));
-        settings.profiles.insert(
-            "kojo".into(),
-            Profile {
+        settings.models.insert(
+            "kojo/kojo".into(),
+            ModelSettings {
                 context_window: Some(1_000_000),
                 max_output_tokens: Some(64_000),
-                ..Profile::for_model("kojo/kojo")
+                ..ModelSettings::default()
             },
         );
-        settings.profiles.insert("llama/qwen-3-4b".into(), Profile::for_model("llama/qwen-3-4b"));
+        settings.favorites.push("kojo/kojo".into());
+        settings.recent_models = vec!["kojo/kojo".into(), "llama/qwen-3-4b".into()];
         settings
     }
 
@@ -1907,7 +2054,10 @@ mod tests {
         settings.providers.get_mut("kojo").unwrap().remove = vec!["parallel_tool_calls".into()];
         settings.save(&paths).unwrap();
         let loaded = Settings::load(&paths).unwrap();
-        assert_eq!(loaded.profiles, settings.profiles);
+        assert_eq!(loaded.model, settings.model);
+        assert_eq!(loaded.models, settings.models);
+        assert_eq!(loaded.favorites, settings.favorites);
+        assert_eq!(loaded.recent_models, settings.recent_models);
         assert_eq!(loaded.providers, settings.providers);
         assert_eq!(loaded.version, SETTINGS_VERSION);
         assert_eq!(loaded.agent.mode, Permission::Yolo);
@@ -1916,7 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_runs_the_profile_with_cli_overrides_on_top() {
+    fn resolve_runs_the_model_with_cli_overrides_on_top() {
         let dir = tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
@@ -1931,23 +2081,21 @@ mod tests {
             Config::resolve(&Cli::parse_from(all), &settings, &credentials, paths.clone()).unwrap()
         };
 
-        let from_profile = resolve(&[]);
-        assert_eq!(from_profile.profile, "kojo");
-        assert_eq!(from_profile.model, "kojo");
-        assert_eq!(from_profile.model_ref(), "kojo/kojo");
-        assert_eq!(from_profile.connection.request_url(), "https://api.kojo.sh/v1/chat/completions");
-        assert_eq!(from_profile.connection.api_key.as_deref(), Some("sk-kojo"));
-        assert_eq!(from_profile.model_limits.context_window, 1_000_000);
-        assert_eq!(from_profile.model_limits.configured_output_tokens, Some(64_000));
-        assert_eq!(from_profile.permission, Permission::Auto);
+        let from_default = resolve(&[]);
+        assert_eq!(from_default.model, "kojo");
+        assert_eq!(from_default.model_ref(), "kojo/kojo");
+        assert_eq!(from_default.connection.request_url(), "https://api.kojo.sh/v1/chat/completions");
+        assert_eq!(from_default.connection.api_key.as_deref(), Some("sk-kojo"));
+        assert_eq!(from_default.model_limits.context_window, 1_000_000);
+        assert_eq!(from_default.model_limits.configured_output_tokens, Some(64_000));
+        assert_eq!(from_default.permission, Permission::Auto);
 
         let other = resolve(&["--profile", "llama/qwen-3-4b"]);
         assert_eq!(other.model, "qwen-3-4b");
         assert_eq!(other.connection.base_url, "http://localhost:8080/v1");
         assert_eq!(other.connection.api_key, None, "a local server needs no key");
 
-        // A bare model is a model on the profile's own provider; a qualified
-        // one may be anywhere.
+        // A bare model is qualified with the active provider; a qualified one may be anywhere.
         assert_eq!(resolve(&["--model", "kojo-mini"]).model_ref(), "kojo/kojo-mini");
         assert_eq!(resolve(&["--model", "llama/other"]).model_ref(), "llama/other");
 
@@ -1965,9 +2113,8 @@ mod tests {
     #[test]
     fn roles_resolve_across_providers_and_a_missing_one_inherits() {
         let mut settings = settings();
-        let profile = settings.profiles.get_mut("kojo").unwrap();
-        profile.roles.insert("aux".into(), "llama/qwen-3-4b".into());
-        profile.roles.insert("subagent".into(), "gone/model".into());
+        settings.roles.insert("aux".into(), "llama/qwen-3-4b".into());
+        settings.roles.insert("subagent".into(), "gone/model".into());
         let dir = tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
@@ -1986,30 +2133,29 @@ mod tests {
     }
 
     #[test]
-    fn profile_names_are_free_text_on_one_line() {
-        assert!(validate_profile_name("openrouter/openai/gpt-6-astra").is_ok());
-        assert!(validate_profile_name("Fast local (4b)").is_ok());
-        assert!(validate_profile_name("  ").is_err());
-        assert!(validate_profile_name("two\nlines").is_err());
+    fn favorites_and_recents_track_model_usage() {
         let mut settings = settings();
-        assert_eq!(settings.add_profile("kojo/kojo"), "kojo/kojo");
-        assert_eq!(settings.add_profile("kojo/kojo"), "kojo/kojo (2)");
-        assert_eq!(settings.profile_for("llama/qwen-3-4b"), Some("llama/qwen-3-4b"));
+        settings.select_model("llama/qwen-3-4b");
+        assert_eq!(settings.model, "llama/qwen-3-4b");
+        assert_eq!(settings.recent_models[0], "llama/qwen-3-4b");
+        assert!(settings.toggle_favorite("llama/qwen-3-4b"));
+        assert!(settings.is_favorite("llama/qwen-3-4b"));
+        assert!(!settings.toggle_favorite("llama/qwen-3-4b"));
+        assert!(!settings.is_favorite("llama/qwen-3-4b"));
     }
 
     #[test]
-    fn removing_a_provider_takes_its_profiles_and_roles_with_it() {
+    fn removing_a_provider_cleans_models_and_roles() {
         let mut settings = settings();
-        settings.profiles.get_mut("kojo").unwrap().roles.insert("aux".into(), "llama/qwen-3-4b".into());
-        settings.default_profile = "llama/qwen-3-4b".into();
+        settings.roles.insert("aux".into(), "llama/qwen-3-4b".into());
+        settings.model = "llama/qwen-3-4b".into();
         assert_eq!(settings.remove_provider("llama"), ["llama/qwen-3-4b"]);
-        assert_eq!(settings.default_profile, "kojo", "the default moves to what is left");
-        assert!(settings.profiles["kojo"].roles.is_empty());
-        assert!(settings.remove_profile("kojo").is_err(), "the last profile stays");
+        assert_eq!(settings.model, "kojo/kojo", "the active model moves to what is left");
+        assert!(settings.roles.is_empty());
     }
 
     #[test]
-    fn version_two_settings_become_providers_and_profiles() {
+    fn version_two_settings_migrate_to_model_first() {
         let dir = tempdir().unwrap();
         let paths = AbacusPaths::under(dir.path().join("home"));
         fs::create_dir_all(&paths.endpoints_dir).unwrap();
@@ -2068,41 +2214,28 @@ tool_format = "hermes"
 
         let settings = Settings::load(&paths).unwrap();
         assert_eq!(settings.version, SETTINGS_VERSION);
-        // The two OpenRouter profiles shared an endpoint and a key, so they
-        // share one provider, named after the preset it matches.
         assert_eq!(settings.providers.keys().collect::<Vec<_>>(), ["codex", "ollama", "openrouter", "unfinished"]);
-        assert_eq!(settings.profiles["default"].model, "openrouter/anthropic/claude-sonnet-4.5");
-        assert_eq!(settings.profiles["cheap"].model, "openrouter/deepseek/deepseek-v4-flash");
-        assert_eq!(settings.profiles["default"].roles["aux"], "openrouter/openai/gpt-5-mini");
-        assert_eq!(settings.profiles["default"].upstreams, ["Anthropic"]);
-        assert!(!settings.profiles["default"].allow_fallbacks);
-        assert_eq!(settings.profiles["local"].model, "ollama/qwen3-coder");
-        // Leftover [agent] limits and the tool format move onto the profiles.
-        assert_eq!(settings.profiles["local"].context_window, Some(128_000));
-        assert_eq!(settings.profiles["local"].tool_format.as_deref(), Some("hermes"));
-        // The endpoint file is folded into its provider.
-        assert_eq!(settings.profiles["codex"].model, "codex/gpt-5.6-luna");
+        assert_eq!(settings.model, "openrouter/anthropic/claude-sonnet-4.5");
+        assert_eq!(settings.roles["aux"], "openrouter/openai/gpt-5-mini");
+        assert_eq!(settings.models["openrouter/anthropic/claude-sonnet-4.5"].upstreams, ["Anthropic"]);
+        assert!(!settings.models["openrouter/anthropic/claude-sonnet-4.5"].allow_fallbacks);
+        assert_eq!(settings.models["ollama/qwen3-coder"].context_window, Some(128_000));
+        assert_eq!(settings.models["ollama/qwen3-coder"].tool_format.as_deref(), Some("hermes"));
         assert_eq!(settings.providers["codex"].token_field.as_deref(), Some("tokens.access_token"));
         assert_eq!(settings.providers["codex"].base_url, "https://chatgpt.com/backend-api/codex");
-        // A profile with no model was never runnable; its provider stays.
-        assert!(!settings.profiles.contains_key("unfinished"));
-        assert_eq!(settings.default_profile, "default");
         assert!(settings.is_configured());
-        // Approvals were always on, so this becomes YOLO; AUTO otherwise.
         assert_eq!(settings.agent.mode, Permission::Yolo);
         assert_eq!(settings.agent.max_steps, 64);
         assert!(!settings.ui.vim_mode, "everything else is carried over");
 
-        // The key is now under the provider's id too, and the old entries stay.
         let credentials = Credentials::load(&paths).unwrap();
         assert_eq!(credentials.keys.get("openrouter").map(String::as_str), Some("sk-or-1"));
         assert_eq!(credentials.keys.get("default").map(String::as_str), Some("sk-or-1"));
-        // Saved in the new shape, with the original kept.
         assert_eq!(fs::read_to_string(paths.root.join("config.toml.v2.bak")).unwrap(), old);
         assert!(fs::read_to_string(&paths.config_file).unwrap().contains("[providers.openrouter]"));
-        // And loading again changes nothing.
         let again = Settings::load(&paths).unwrap();
-        assert_eq!(again.profiles, settings.profiles);
+        assert_eq!(again.model, settings.model);
+        assert_eq!(again.models, settings.models);
         assert_eq!(again.providers, settings.providers);
     }
 
@@ -2125,10 +2258,11 @@ tool_format = "hermes"
 
         let settings = Settings::load(&paths).unwrap();
         let credentials = Credentials::load(&paths).unwrap();
-        let key_of = |profile: &str| credentials.keys[settings.profiles[profile].provider()].clone();
-        assert_eq!(key_of("default"), "work-key");
-        assert_eq!(key_of("openrouter"), "personal-key");
-        assert_ne!(settings.profiles["default"].provider(), settings.profiles["openrouter"].provider());
+        let active_provider = settings.active_provider().unwrap();
+        let other_provider = settings.providers.keys().find(|k| k.as_str() != active_provider).unwrap();
+        assert_eq!(credentials.keys[active_provider], "work-key");
+        assert_eq!(credentials.keys[other_provider], "personal-key");
+        assert_ne!(active_provider, other_provider);
     }
 
     #[test]

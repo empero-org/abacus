@@ -1,16 +1,15 @@
-//! The `/profile` hub: the profiles, and every provider's searchable model
-//! list, in one surface.
+//! The unified `/model` picker: search across every configured provider at
+//! once, pin favorites, switch models in one keypress, or assign background
+//! roles.
 
 use super::*;
 
-/// The `/profile` hub: a sidebar of scopes beside a list.
-///
-/// Both columns live inside one bordered surface, joined by `┬`/`┴` junctions
-/// punched into the border after the block is drawn — ratatui has no notion of
-/// an interior rule, and drawing two blocks side by side would fence the
-/// columns apart instead of tying them together.
+/// Rows reserved below the list for the rule and the detail line.
+pub(super) const HUB_DETAIL_ROWS: u16 = 2;
+
+/// Draw the unified `/model` picker overlay.
 pub(super) fn draw_model_hub(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    use crate::model_hub::{Pane, Pick, Scope};
+    use crate::model_hub::{ListRow, Pick, ProviderFilter};
     let Some(hub) = &app.model_hub else {
         return;
     };
@@ -18,388 +17,275 @@ pub(super) fn draw_model_hub(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Pick::Assign(role) => Some(crate::roles::role(role).map_or(role.as_str(), |role| role.label)),
         Pick::Use => None,
     };
-    let hints: &[(&str, &str)] = match (hub.pane, hub.current_scope(), assigning, hub.prompt.is_some()) {
-        (_, _, _, true) => &[("enter", "confirm"), ("esc", "cancel")],
-        (Pane::Sidebar, _, _, _) => &[("↑↓", "scope"), ("→ enter", "open"), ("esc", "close")],
-        (Pane::Body, Scope::Profiles, _, _) => &[
-            ("↑↓", "select"),
-            ("enter", "switch"),
-            ("e", "edit"),
-            ("r", "rename"),
-            ("d", "delete"),
-            ("n", "new"),
-            ("esc", "close"),
-        ],
-        (Pane::Body, _, Some(_), _) => &[("↑↓", "select"), ("enter", "assign"), ("type", "filter"), ("esc", "back")],
-        (Pane::Body, _, None, _) => &[
-            ("↑↓", "select"),
-            ("enter", "use"),
-            ("type", "filter"),
+    let hints: &[(&str, &str)] = match assigning {
+        Some(_) => &[
+            ("enter", "assign"),
+            ("tab", "provider"),
+            ("^X", "inherit"),
             ("^R", "refresh"),
-            ("←", "scopes"),
+            ("esc", "back"),
+        ],
+        None => &[
+            ("enter", "switch"),
+            ("tab", "provider"),
+            ("^P", "pin"),
+            ("^E", "effort"),
+            ("^A", "add provider"),
+            ("^R", "refresh"),
             ("esc", "close"),
         ],
     };
-    // Full-bleed rather than a centred card: this is a surface you go *to*,
-    // and a floating panel with the composer showing around its edges reads as
-    // a dialog you are meant to dismiss.
-    let popup = area;
     let title = match assigning {
-        Some(role) => format!("PROFILE · choose the {}", role.to_ascii_lowercase()),
-        None => "PROFILES".to_owned(),
-    };
-    // The hint strip is a row of the body, not a caption on the bottom border:
-    // the column rule has to land somewhere, and it lands on the rule above
-    // the hints rather than in the middle of their text.
-    let inner = open_overlay(frame, popup, &title, primary(), &[]);
-    let columns = Rect { height: inner.height.saturating_sub(2), ..inner };
-    let footer = Rect { y: inner.bottom().saturating_sub(2), height: 2, ..inner };
-
-    // Sidebar width is content-driven within bounds: wide enough for the
-    // longest provider name and its count, never wide enough to starve the
-    // list of the columns that carry the metadata.
-    let widest = hub
-        .scopes
-        .iter()
-        .map(|scope| match scope {
-            Scope::Profiles => "profiles".len() + 4,
-            Scope::Separator => 0,
-            Scope::Provider { name, .. } => name.chars().count() + 4,
-            Scope::AddProvider => "+ add provider".len(),
-        })
-        .max()
-        .unwrap_or(0);
-    let sidebar_width = (widest as u16 + 6).clamp(18, 30);
-    let split = ui::split(columns, sidebar_width);
-    let narrow = split.body.width < ui::MIN_SPLIT_BODY;
-
-    frame.render_widget(Paragraph::new(Text::from(vec![ui::rule(inner.width), Line::from(ui::hints(hints))])), footer);
-    if !narrow {
-        draw_hub_divider(frame, popup, footer.y, split.divider_x);
-        draw_hub_sidebar(frame, split.sidebar, app, hub);
-    }
-    let body = if narrow { columns } else { split.body };
-    match hub.current_scope() {
-        Scope::Profiles => draw_hub_profiles(frame, body, app, hub),
-        Scope::Separator => {}
-        Scope::Provider { id, .. } => {
-            let catalog = app.catalogs.get(id).unwrap_or(&crate::model_hub::Catalog::Idle);
-            draw_hub_models(frame, body, app, hub, id, catalog);
-        }
-        Scope::AddProvider => {
-            let lines = vec![
-                Line::from(fg("  Connect another provider: a preset, or any endpoint by URL.", text())),
-                Line::default(),
-                Line::from(fg("  Enter opens the list.", muted())),
-            ];
-            frame.render_widget(Paragraph::new(Text::from(lines)), body);
-        }
-    }
-}
-
-/// The interior column rule, plus the junctions where it meets the border.
-pub(super) fn draw_hub_divider(frame: &mut Frame<'_>, popup: Rect, footer_y: u16, column: u16) {
-    let palette = crate::theme::active();
-    let set = ui::glyphs();
-    let buffer = frame.buffer_mut();
-    for row in popup.y..=footer_y {
-        let glyph = if row == popup.y {
-            set.tee_down
-        } else if row == footer_y {
-            set.tee_up
-        } else {
-            set.track
-        };
-        if let Some(cell) = buffer.cell_mut((column, row)) {
-            cell.set_symbol(glyph).set_style(Style::default().fg(palette.border).bg(palette.overlay));
-        }
-    }
-}
-
-pub(super) fn draw_hub_sidebar(frame: &mut Frame<'_>, area: Rect, app: &App, hub: &crate::model_hub::ModelHub) {
-    use crate::model_hub::{Catalog, Pane, Scope};
-    let width = area.width as usize;
-    let focused = hub.pane == Pane::Sidebar;
-    let active_provider =
-        app.settings.active_profile().map(|profile| profile.provider().to_owned()).unwrap_or_default();
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for (index, scope) in hub.scopes.iter().enumerate() {
-        if lines.len() >= area.height as usize {
-            break;
-        }
-        let rect = Rect { y: area.y + lines.len() as u16, height: 1, ..area };
-        if matches!(scope, Scope::Separator) {
-            lines.push(ui::rule(area.width));
-            continue;
-        }
-        let selected = index == hub.scope;
-        app.hits.borrow_mut().hub_scope.push((rect, index));
-        // The cursor only shows in the column that has the keyboard, so it is
-        // always unambiguous which list the arrow keys are driving.
-        let state = app.row_state(rect, selected && focused);
-        let (label, annotation, mark) = match scope {
-            Scope::Profiles => ("profiles".to_owned(), app.settings.profiles.len().to_string(), None),
-            Scope::Provider { id, name } => {
-                let catalog = app.catalogs.get(id).unwrap_or(&Catalog::Idle);
-                (name.clone(), catalog.annotation(), Some(*id == active_provider))
-            }
-            Scope::AddProvider => ("+ add provider".to_owned(), String::new(), None),
-            Scope::Separator => unreachable!("handled above"),
-        };
-        let mut content: Vec<Span<'static>> = Vec::new();
-        if let Some(active) = mark {
-            content.push(ui::state_mark(active));
-            content.push(Span::raw(" "));
-        }
-        let label_width = width.saturating_sub(2 + ui::spans_width(&content) + annotation.chars().count() + 1);
-        content.push(Span::styled(ui::truncate(&label, label_width), emphasis(selected)));
-        let used = ui::spans_width(&content) + 2;
-        let gap = width.saturating_sub(used + annotation.chars().count()).max(1);
-        content.push(Span::raw(" ".repeat(gap)));
-        content.push(fg(annotation, rail()));
-        lines.push(ui::list_row(state, width, content));
-    }
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
-}
-
-/// Rows reserved below a hub list for the rule and the detail block.
-pub(super) const HUB_DETAIL_ROWS: u16 = 3;
-
-pub(super) fn draw_hub_profiles(frame: &mut Frame<'_>, area: Rect, app: &App, hub: &crate::model_hub::ModelHub) {
-    use crate::model_hub::{HubPrompt, Pane};
-    let rows = crate::model_hub::profile_rows(&app.settings);
-    let width = area.width as usize;
-    let focused = hub.pane == Pane::Body;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if rows.is_empty() {
-        lines.push(Line::from(fg("  No profiles yet — pick a model in a provider's list to make one.", muted())));
-    }
-    let name_width = rows.iter().map(|row| row.name.chars().count()).max().unwrap_or(0).min(width / 2);
-    let visible = area.height.saturating_sub(HUB_DETAIL_ROWS) as usize;
-    app.hub_rows.set(visible.max(1));
-    for (index, row) in rows.iter().enumerate().skip(hub.window).take(visible) {
-        let rect = Rect { y: area.y + lines.len() as u16, height: 1, ..area };
-        app.hits.borrow_mut().hub_body.push((rect, index));
-        let selected = index == hub.selected;
-        let state = app.row_state(rect, selected && focused);
-        let mut content = vec![ui::state_mark(row.active), Span::raw(" ")];
-        content.push(Span::styled(format!("{:<name_width$}", ui::truncate(&row.name, name_width)), emphasis(selected)));
-        // A profile named after its model says it once.
-        if row.model != row.name {
-            content.push(fg(format!("  {}", row.model), rail()));
-        }
-        if !row.settings.is_empty() {
-            content.push(fg(format!("  {}", row.settings), muted()));
-        }
-        lines.push(ui::list_row(state, width, ui::fit(content, width.saturating_sub(3))));
-    }
-    while lines.len() + HUB_DETAIL_ROWS as usize <= area.height as usize {
-        lines.push(Line::default());
-    }
-    lines.truncate(area.height.saturating_sub(2) as usize);
-    lines.push(ui::rule(area.width));
-    lines.push(match &hub.prompt {
-        Some(HubPrompt::Rename { name, input }) => {
-            let field = Line::from(vec![fg(format!("  rename {name} → "), muted()), fg(input.text(), text())]);
-            let (_, column) = input.cursor_position();
-            let x = area.x + 2 + format!("rename {name} → ").chars().count() as u16 + column as u16;
-            frame.set_cursor_position((x.min(area.right().saturating_sub(1)), area.bottom().saturating_sub(1)));
-            field
-        }
-        Some(HubPrompt::ConfirmDelete { name }) => {
-            Line::from(vec![bold(format!("  delete {name}?"), danger()), fg("  enter confirms · esc cancels", muted())])
-        }
+        Some(role) => format!("MODEL · choose {}", role.to_ascii_lowercase()),
         None => {
-            let model = rows.get(hub.selected).map(|row| row.model.as_str()).unwrap_or_default();
-            Line::from(fg(format!("  {}", ui::truncate(model, width.saturating_sub(2))), muted()))
+            let effort = app
+                .config
+                .reasoning_effort
+                .map(|e| format!(" · effort: {}", e.label()))
+                .unwrap_or_default();
+            format!("MODELS{effort}")
         }
-    });
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
-}
-
-pub(super) fn draw_hub_models(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &App,
-    hub: &crate::model_hub::ModelHub,
-    provider: &str,
-    catalog: &crate::model_hub::Catalog,
-) {
-    use crate::model_hub::{Catalog, Pane, Pick};
-    let width = area.width as usize;
-    let focused = hub.pane == Pane::Body;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    // The search row is always live — there is no mode to enter, so there is
-    // none to forget to leave.
-    let query = if hub.search.is_empty() { fg("type to filter", rail()) } else { fg(hub.search.clone(), text()) };
-    lines.push(Line::from(vec![bold(format!("{} ", ui::glyphs().prompt), primary()), query]));
-    lines.push(Line::default());
-
-    let list_height = area.height.saturating_sub(lines.len() as u16 + HUB_DETAIL_ROWS) as usize;
-    app.hub_rows.set(list_height.max(1));
-    let matched = crate::model_hub::filter(catalog.cards(), &hub.search);
-    // The model marked is the one Enter would replace: the role's when
-    // assigning, the session's otherwise.
-    let current = match &hub.pick {
-        Pick::Assign(role) => {
-            app.settings.active_profile().and_then(|profile| profile.resolve_role(role)).map(|r| r.model)
-        }
-        Pick::Use => Some(app.config.model_ref()),
+    };
+    let inner = open_overlay(frame, area, &title, primary(), &[]);
+    if inner.height < 6 || inner.width < 20 {
+        return;
     }
-    .unwrap_or_default();
-    let has_profile = |model: &str| app.settings.profile_for(&crate::providers::join_ref(provider, model)).is_some();
 
-    // Column widths are measured over the visible window alone, so scrolling
-    // through a stretch of unpriced models closes the price column instead of
-    // holding a gutter open for rows that are not on screen.
-    let visible: Vec<&crate::model_info::ModelCard> =
-        matched.iter().skip(hub.window).take(list_height).copied().collect();
-    let cells: Vec<Vec<String>> = visible.iter().map(|card| vec![card.context_label(), card.cost_label()]).collect();
-    let widths = ui::metric_widths(cells.iter().map(Vec::as_slice), 2);
+    // Layout inside overlay:
+    //   row 0: provider filter pills
+    //   row 1: search input
+    //   row 2: rule
+    //   rows 3..body_end: scrollable model list
+    //   body_end..footer_y: rule + detail line
+    //   footer_y..bottom: rule + hints
+    let footer = Rect { y: inner.bottom().saturating_sub(2), height: 2, ..inner };
+    frame.render_widget(Paragraph::new(Text::from(vec![ui::rule(inner.width), Line::from(ui::hints(hints))])), footer);
+
+    let pill_area = Rect { y: inner.y, height: 1, ..inner };
+    draw_provider_pills(frame, pill_area, app, hub);
+
+    let search_area = Rect { y: inner.y + 1, height: 1, ..inner };
+    let placeholder = match hub.current_filter() {
+        ProviderFilter::All => "type to search across all providers…".to_owned(),
+        ProviderFilter::Provider { name, .. } => format!("type to search {name}…"),
+    };
+    let query_span = if hub.search.is_empty() { fg(placeholder, rail()) } else { fg(hub.search.clone(), text()) };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![bold(format!(" {} ", ui::glyphs().prompt), primary()), query_span])),
+        search_area,
+    );
+
+    let rule_area = Rect { y: inner.y + 2, height: 1, ..inner };
+    frame.render_widget(Paragraph::new(ui::rule(inner.width)), rule_area);
+
+    let body_y = inner.y + 3;
+    let body_height = footer.y.saturating_sub(body_y);
+    if body_height <= HUB_DETAIL_ROWS {
+        return;
+    }
+    let body = Rect { y: body_y, height: body_height, ..inner };
+
+    let active_ref = app.hub_active_ref(hub);
+    let list = crate::model_hub::build_list(&app.settings, &app.catalogs, hub.current_filter(), &hub.search, &active_ref);
+    let list_height = body.height.saturating_sub(HUB_DETAIL_ROWS) as usize;
+    app.hub_rows.set(list_height.max(1));
+
+    let width = body.width as usize;
+    let visible_rows: Vec<ListRow> = list.rows.iter().skip(hub.window).take(list_height).copied().collect();
+
+    // Measure metric columns over the visible model rows only.
+    let visible_cells: Vec<Option<Vec<String>>> = visible_rows
+        .iter()
+        .map(|row| match row {
+            ListRow::Section(_) => None,
+            ListRow::Model(idx) => {
+                let entry = &list.entries[*idx];
+                let ctx = entry.card.as_ref().map(|c| c.context_label()).unwrap_or_default();
+                let cost = entry.card.as_ref().map(|c| c.cost_label()).unwrap_or_default();
+                Some(vec![ctx, cost])
+            }
+        })
+        .collect();
+    let widths = ui::metric_widths(visible_cells.iter().flatten().map(Vec::as_slice), 2);
     let metrics = ui::metrics_width(&widths);
 
-    if visible.is_empty() {
-        lines.push(Line::from(fg(
-            match catalog {
-                Catalog::Loading => "  Asking the provider what it serves…".to_owned(),
-                Catalog::Failed(error) => format!("  {error}"),
-                Catalog::Idle => "  Nothing listed yet.".to_owned(),
-                Catalog::Ready(_) if !hub.search.is_empty() => "  Nothing matches that filter.".to_owned(),
-                Catalog::Ready(_) => {
-                    "  The provider lists no models. Add some under /config → Providers → Extra models.".to_owned()
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if list.entries.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(fg(app.hub_empty_message(hub), muted())));
+    } else {
+        for (offset, row) in visible_rows.iter().enumerate() {
+            let rect = Rect { y: body.y + lines.len() as u16, height: 1, ..body };
+            match row {
+                ListRow::Section(label) => {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        bold(label.to_ascii_uppercase(), rail()),
+                    ]));
                 }
-            },
-            if matches!(catalog, Catalog::Failed(_)) { danger() } else { muted() },
-        )));
-    }
-    for (offset, card) in visible.iter().enumerate() {
-        let index = hub.window + offset;
-        let rect = Rect { y: area.y + lines.len() as u16, height: 1, ..area };
-        app.hits.borrow_mut().hub_body.push((rect, index));
-        let selected = index == hub.selected;
-        let state = app.row_state(rect, selected && focused);
-        let mut content: Vec<Span<'static>> = Vec::new();
-        // The supplier is a dim prefix rather than an indent level: it groups
-        // a long list visually while every id still starts at the same column.
-        if let Some(owner) = &card.provider {
-            content.push(fg(format!("{owner}/"), rail()));
+                ListRow::Model(idx) => {
+                    let entry = &list.entries[*idx];
+                    app.hits.borrow_mut().hub_body.push((rect, *idx));
+                    let selected = *idx == hub.selected;
+                    let state = app.row_state(rect, selected);
+
+                    let mut content: Vec<Span<'static>> = Vec::new();
+                    if entry.favorite {
+                        content.push(fg("★ ", primary()));
+                    } else {
+                        content.push(Span::raw("  "));
+                    }
+                    if entry.active {
+                        content.push(ui::state_mark(true));
+                        content.push(Span::raw(" "));
+                    } else {
+                        content.push(Span::raw("  "));
+                    }
+                    if matches!(hub.current_filter(), ProviderFilter::All) {
+                        content.push(fg(format!("{}/", entry.provider), rail()));
+                    }
+                    content.push(Span::styled(
+                        entry.model.clone(),
+                        Style::default().fg(if selected { primary() } else { text() }).add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                    ));
+                    if !entry.overrides.is_empty() {
+                        content.push(fg(format!("  {}", entry.overrides), muted()));
+                    }
+                    let label_width = width.saturating_sub(metrics + 4);
+                    let mut rendered = ui::fit(content, label_width);
+                    if let Some(cells) = &visible_cells[offset]
+                        && metrics > 0
+                    {
+                        rendered.push(Span::raw("  "));
+                        rendered.extend(ui::metric_cells(cells, &widths));
+                    }
+                    lines.push(ui::list_row(state, width, rendered));
+                }
+            }
         }
-        content.push(Span::styled(
-            card.short_id().to_owned(),
-            Style::default().fg(if selected { primary() } else { text() }).add_modifier(if selected {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-        ));
-        if crate::providers::join_ref(provider, &card.id) == current {
-            content.push(fg(format!(" {}", ui::glyphs().ok), success()));
-        } else if hub.pick == Pick::Use && has_profile(&card.id) {
-            content.push(fg(" ·profile", rail()));
-        }
-        let label_width = width.saturating_sub(metrics + 4);
-        let mut row = ui::fit(content, label_width);
-        row.push(Span::raw("  "));
-        row.extend(ui::metric_cells(&cells[offset], &widths));
-        lines.push(ui::list_row(state, width, row));
     }
 
-    while lines.len() + HUB_DETAIL_ROWS as usize <= area.height as usize {
+    while lines.len() + HUB_DETAIL_ROWS as usize <= body.height as usize {
         lines.push(Line::default());
     }
-    lines.truncate(area.height.saturating_sub(2) as usize);
-    lines.push(ui::rule(area.width));
-    lines.push(hub_detail(matched.get(hub.selected).copied(), width.saturating_sub(2)));
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    lines.truncate(body.height.saturating_sub(HUB_DETAIL_ROWS) as usize);
+    lines.push(ui::rule(body.width));
+    let selected_entry = list.entries.get(hub.selected);
+    lines.push(hub_detail(selected_entry, width.saturating_sub(2)));
+    frame.render_widget(Paragraph::new(Text::from(lines)), body);
 }
 
-/// The one-line fact block under the model list.
-///
-/// A row of comparable, `·`-joined facts about the selected model — the shape
-/// of it, then the prose. Truncation eats the description first, which is the
-/// part you can afford to lose.
-pub(super) fn hub_detail(card: Option<&crate::model_info::ModelCard>, width: usize) -> Line<'static> {
-    let Some(card) = card else {
+/// Draw the clickable provider filter pills along the top row.
+fn draw_provider_pills(frame: &mut Frame<'_>, area: Rect, app: &App, hub: &crate::model_hub::ModelHub) {
+    use crate::model_hub::{Catalog, ProviderFilter};
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut cursor_x = area.x + 1;
+    let max_x = area.right();
+
+    for (index, filter) in hub.filters.iter().enumerate() {
+        let label = match filter {
+            ProviderFilter::All => "All".to_owned(),
+            ProviderFilter::Provider { id, name } => {
+                let catalog = app.catalogs.get(id).unwrap_or(&Catalog::Idle);
+                format!("{name} ({})", catalog.annotation())
+            }
+        };
+        let active = index == hub.filter_index;
+        let text_str = if active { format!("[{label}]") } else { format!(" {label} ") };
+        let w = text_str.chars().count() as u16;
+        if cursor_x + w >= max_x {
+            break;
+        }
+        let rect = Rect { x: cursor_x, y: area.y, width: w, height: 1 };
+        app.hits.borrow_mut().hub_scope.push((rect, index));
+        spans.push(if active { bold(text_str, primary()) } else { fg(text_str, muted()) });
+        spans.push(Span::raw(" "));
+        cursor_x += w + 1;
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// One-line fact summary for the currently highlighted model.
+pub(super) fn hub_detail(entry: Option<&crate::model_hub::ModelEntry>, width: usize) -> Line<'static> {
+    let Some(entry) = entry else {
         return Line::default();
     };
-    let mut facts = vec![card.name.clone().unwrap_or_else(|| card.id.clone())];
-    let context = card.context_label();
-    if !context.is_empty() {
-        facts.push(context);
+    let mut facts = Vec::new();
+    if let Some(card) = &entry.card {
+        facts.push(card.name.clone().unwrap_or_else(|| entry.reference.clone()));
+        let context = card.context_label();
+        if !context.is_empty() {
+            facts.push(context);
+        }
+        if let Some(output) = card.max_output_tokens {
+            facts.push(format!("{} out", ui::format_count(output as u64)));
+        }
+        let cost = card.cost_label();
+        if !cost.is_empty() {
+            facts.push(if cost == "free" { cost } else { format!("{cost} per M") });
+        }
+        if card.reasoning {
+            facts.push("reasoning".to_owned());
+        }
+        if card.vision {
+            facts.push("vision".to_owned());
+        }
+        if let Some(description) = &card.description {
+            facts.push(description.clone());
+        }
+    } else {
+        facts.push(entry.reference.clone());
+        facts.push(entry.provider_name.clone());
     }
-    if let Some(output) = card.max_output_tokens {
-        facts.push(format!("{} out", ui::format_count(output as u64)));
-    }
-    let cost = card.cost_label();
-    if !cost.is_empty() {
-        facts.push(if cost == "free" { cost } else { format!("{cost} per M") });
-    }
-    if card.reasoning {
-        facts.push("reasoning".to_owned());
-    }
-    if card.vision {
-        facts.push("vision".to_owned());
-    }
-    if let Some(description) = &card.description {
-        facts.push(description.clone());
-    }
-    // Indented to the content column, so the facts sit under the model names
-    // rather than under the cursor gutter.
     let mut spans = vec![Span::raw("  ")];
     spans.extend(ui::fit(ui::facts(&facts).spans, width));
     Line::from(spans)
 }
 
-/// Keys for the `/profile` hub.
-///
-/// A model list is searchable, so plain letters type rather than navigate —
-/// there is no vim-style `j`/`k` there, because a model list is something you
-/// filter your way through, not something you walk. The sidebar and the
-/// profiles list have no search and keep them; the profiles list also takes
-/// single-letter actions.
+/// Keyboard handler for the unified `/model` picker.
 pub(super) fn handle_model_hub_key(app: &mut App, key: KeyEvent) {
-    use crate::model_hub::{HubPrompt, Pane, Pick, Scope};
-    let Some(hub) = &app.model_hub else {
+    use crate::model_hub::Pick;
+    let Some(hub) = app.model_hub.clone() else {
         return;
     };
-    if hub.prompt.is_some() {
-        return hub_prompt_key(app, key);
-    }
     let visible = app.hub_rows.get().max(1);
-    let scope = hub.current_scope().clone();
-    let in_body = hub.pane == Pane::Body;
-    let in_profiles = matches!(scope, Scope::Profiles);
-    let in_models = matches!(scope, Scope::Provider { .. });
-    let len = match &scope {
-        Scope::Profiles => app.settings.profiles.len(),
-        Scope::Provider { .. } => crate::model_hub::filter(app.hub_catalog().cards(), &hub.search).len(),
-        _ => 0,
-    };
-    let selected_profile =
-        || crate::model_hub::profile_rows(&app.settings).get(hub.selected).map(|row| row.name.clone());
+    let active_ref = app.hub_active_ref(&hub);
+    let list = crate::model_hub::build_list(&app.settings, &app.catalogs, hub.current_filter(), &hub.search, &active_ref);
 
     match key.code {
         KeyCode::Esc => {
-            let hub = app.model_hub.as_mut().expect("checked above");
-            if in_body && !hub.search.is_empty() {
-                hub.search.clear();
-                hub.reset_body();
-            } else if hub.pane == Pane::Body && hub.pick == Pick::Use && !in_profiles {
-                hub.pane = Pane::Sidebar;
+            if !hub.search.is_empty() {
+                if let Some(hub) = app.model_hub.as_mut() {
+                    hub.search.clear();
+                    hub.reset_body();
+                }
             } else {
                 app.model_hub = None;
             }
         }
-        KeyCode::Tab | KeyCode::Right if !in_body => {
+        KeyCode::Tab => {
             if let Some(hub) = app.model_hub.as_mut() {
-                hub.pane = Pane::Body;
+                hub.cycle_filter(1);
             }
-            app.enter_hub_scope();
         }
-        KeyCode::Left => {
+        KeyCode::BackTab => {
             if let Some(hub) = app.model_hub.as_mut() {
-                hub.pane = Pane::Sidebar;
+                hub.cycle_filter(-1);
+            }
+        }
+        KeyCode::Left if hub.search.is_empty() => {
+            if let Some(hub) = app.model_hub.as_mut() {
+                hub.cycle_filter(-1);
+            }
+        }
+        KeyCode::Right if hub.search.is_empty() => {
+            if let Some(hub) = app.model_hub.as_mut() {
+                hub.cycle_filter(1);
             }
         }
         KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
@@ -410,124 +296,55 @@ pub(super) fn handle_model_hub_key(app: &mut App, key: KeyEvent) {
                 KeyCode::PageUp => -page,
                 _ => page,
             };
-            let hub = app.model_hub.as_mut().expect("checked above");
-            if in_body {
-                hub.move_selection(delta, len, visible);
-            } else {
-                hub.move_scope(delta.signum());
-                app.enter_hub_scope();
-            }
-        }
-        KeyCode::Char('k') | KeyCode::Char('j') if !in_body || in_profiles => {
-            let delta = if key.code == KeyCode::Char('k') { -1 } else { 1 };
-            let hub = app.model_hub.as_mut().expect("checked above");
-            if in_body {
-                hub.move_selection(delta, len, visible);
-            } else {
-                hub.move_scope(delta);
-                app.enter_hub_scope();
+            if let Some(hub) = app.model_hub.as_mut() {
+                hub.move_selection(delta, &list, visible);
             }
         }
         KeyCode::Enter => app.accept_model_hub(),
-        KeyCode::Char('r') if ctrl(key, 'r') && in_models => {
-            if let Some(id) = app.model_hub.as_ref().and_then(|hub| hub.scoped_provider()).map(str::to_owned) {
+        KeyCode::Char('p') if ctrl(key, 'p') => {
+            if let Some(entry) = list.entries.get(hub.selected) {
+                let reference = entry.reference.clone();
+                let pinned = app.settings.toggle_favorite(&reference);
+                let _ = app.settings.save(&app.config.paths);
+                app.status = if pinned {
+                    format!("pinned {reference}")
+                } else {
+                    format!("unpinned {reference}")
+                };
+            }
+        }
+        KeyCode::Char('e') if ctrl(key, 'e') => {
+            app.cycle_effort();
+        }
+        KeyCode::Char('a') if ctrl(key, 'a') => {
+            app.model_hub = None;
+            app.open_provider_picker();
+        }
+        KeyCode::Char('r') if ctrl(key, 'r') => {
+            if let Some(id) = hub.scoped_provider().map(str::to_owned) {
                 app.refresh_catalog(&id, true);
-                app.status = format!("asking {id} for its models again");
-            }
-        }
-        KeyCode::Char('r') if in_body && in_profiles => {
-            if let Some(name) = selected_profile() {
-                let mut input = InputBuffer::new();
-                input.insert_str(&name);
-                app.model_hub.as_mut().expect("checked above").prompt = Some(HubPrompt::Rename { name, input });
-            }
-        }
-        KeyCode::Char('d') if in_body && in_profiles => {
-            if app.settings.profiles.len() <= 1 {
-                app.status = "that is the only profile; add another before deleting it".to_owned();
-            } else if let Some(name) = selected_profile() {
-                app.model_hub.as_mut().expect("checked above").prompt = Some(HubPrompt::ConfirmDelete { name });
-            }
-        }
-        KeyCode::Char('e') if in_body && in_profiles => {
-            if let Some(name) = selected_profile() {
-                if name != app.settings.default_profile || !app.follows_profile {
-                    app.switch_profile(&name);
-                }
-                app.model_hub = None;
-                app.open_config_tab(0);
-            }
-        }
-        KeyCode::Char('n') if in_body && in_profiles => {
-            let hub = app.model_hub.as_mut().expect("checked above");
-            if let Some(index) = hub.scopes.iter().position(|scope| matches!(scope, Scope::Provider { .. })) {
-                hub.scope = index;
-                hub.pane = Pane::Body;
-                hub.search.clear();
-                hub.reset_body();
-                app.enter_hub_scope();
-                app.status = "pick a model — Enter makes a profile for it".to_owned();
+                app.status = format!("refreshing {id} models…");
             } else {
+                app.refresh_all_catalogs(true);
+                app.status = "refreshing all provider catalogs…".to_owned();
+            }
+        }
+        KeyCode::Char('x') if ctrl(key, 'x') && matches!(hub.pick, Pick::Assign(_)) => {
+            if let Pick::Assign(role) = hub.pick {
                 app.model_hub = None;
-                app.open_provider_picker();
+                app.assign_role(&role, None);
             }
         }
-        KeyCode::Backspace if in_body && in_models => {
-            let hub = app.model_hub.as_mut().expect("checked above");
-            hub.search.pop();
-            hub.reset_body();
-        }
-        KeyCode::Char(ch) if in_body && in_models && !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            let hub = app.model_hub.as_mut().expect("checked above");
-            hub.search.push(ch);
-            hub.reset_body();
-        }
-        _ => {}
-    }
-}
-
-/// Keys while the hub asks about a profile: a new name, or a yes to delete.
-fn hub_prompt_key(app: &mut App, key: KeyEvent) {
-    use crate::model_hub::HubPrompt;
-    let Some(prompt) = app.model_hub.as_mut().and_then(|hub| hub.prompt.as_mut()) else {
-        return;
-    };
-    match (prompt, key.code) {
-        (_, KeyCode::Esc) => {
+        KeyCode::Backspace => {
             if let Some(hub) = app.model_hub.as_mut() {
-                hub.prompt = None;
-            }
-        }
-        (HubPrompt::Rename { name, input }, KeyCode::Enter) => {
-            let (from, to) = (name.clone(), input.text());
-            if let Some(hub) = app.model_hub.as_mut() {
-                hub.prompt = None;
-            }
-            let result = app.settings.rename_profile(&from, &to).and_then(|to| {
-                app.save_and_apply_settings()?;
-                Ok(to)
-            });
-            match result {
-                Ok(to) => app.status = format!("renamed to {to}"),
-                Err(error) => app.status = format!("could not rename: {error:#}"),
-            }
-        }
-        (HubPrompt::Rename { input, .. }, _) => edit_buffer(input, key, false),
-        (HubPrompt::ConfirmDelete { name }, KeyCode::Enter | KeyCode::Char('y')) => {
-            let name = name.clone();
-            if let Some(hub) = app.model_hub.as_mut() {
-                hub.prompt = None;
+                hub.search.pop();
                 hub.reset_body();
             }
-            let result = app.settings.remove_profile(&name).and_then(|()| app.save_and_apply_settings());
-            match result {
-                Ok(()) => app.status = format!("profile {name} deleted"),
-                Err(error) => app.status = format!("could not delete: {error:#}"),
-            }
         }
-        (HubPrompt::ConfirmDelete { .. }, KeyCode::Char('n')) => {
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
             if let Some(hub) = app.model_hub.as_mut() {
-                hub.prompt = None;
+                hub.search.push(ch);
+                hub.reset_body();
             }
         }
         _ => {}
@@ -540,37 +357,78 @@ impl App {
         if self.yolo.load(Ordering::Relaxed) { Permission::Yolo } else { Permission::Auto }
     }
 
-    /// Open the hub on the profiles.
-    pub(super) fn open_model_hub(&mut self) {
-        let mut hub = crate::model_hub::ModelHub::new(&self.settings);
-        hub.selected =
-            crate::model_hub::profile_rows(&self.settings).iter().position(|row| row.active).unwrap_or_default();
-        self.model_hub = Some(hub);
-    }
-
-    /// Open the hub to choose the model for `role` of the active profile.
-    pub(super) fn open_role_picker(&mut self, role: &str) {
-        self.model_hub = Some(crate::model_hub::ModelHub::assigning(&self.settings, role));
-        self.enter_hub_scope();
-    }
-
-    /// Open the hub on one provider's models, to run one of them.
-    pub(super) fn open_provider_models(&mut self, provider: &str) {
-        let mut hub = crate::model_hub::ModelHub::new(&self.settings);
-        if let Some(index) = hub
-            .scopes
-            .iter()
-            .position(|scope| matches!(scope, crate::model_hub::Scope::Provider { id, .. } if id == provider))
-        {
-            hub.scope = index;
+    /// Which model reference is marked active in the picker.
+    pub(super) fn hub_active_ref(&self, hub: &crate::model_hub::ModelHub) -> String {
+        match &hub.pick {
+            crate::model_hub::Pick::Assign(role) => {
+                self.settings.resolve_role(role).map(|r| r.model).unwrap_or_default()
+            }
+            crate::model_hub::Pick::Use => self.config.model_ref(),
         }
-        self.model_hub = Some(hub);
-        self.enter_hub_scope();
     }
 
-    /// Ask `provider` for its models in the background. Unless `force`d, a
-    /// list already showing is only refreshed once the copy on disk is a day
-    /// old; one being fetched is never fetched twice.
+    fn hub_empty_message(&self, hub: &crate::model_hub::ModelHub) -> String {
+        use crate::model_hub::{Catalog, ProviderFilter};
+        if self.settings.providers.is_empty() {
+            return "  No providers connected yet — press ^A to add one.".to_owned();
+        }
+        if !hub.search.is_empty() {
+            return "  Nothing matches that search.".to_owned();
+        }
+        match hub.current_filter() {
+            ProviderFilter::Provider { id, .. } => match self.catalogs.get(id).unwrap_or(&Catalog::Idle) {
+                Catalog::Loading => "  Asking the provider what it serves…".to_owned(),
+                Catalog::Failed(error) => format!("  {error}"),
+                Catalog::Idle => "  Loading models…".to_owned(),
+                Catalog::Ready(_) => {
+                    "  This provider lists no models. Add some under /config → Providers → Advanced → Extra models."
+                        .to_owned()
+                }
+            },
+            ProviderFilter::All => {
+                let any_loading = self.catalogs.values().any(|c| matches!(c, Catalog::Loading));
+                if any_loading {
+                    "  Loading models from your providers…".to_owned()
+                } else {
+                    "  No models listed yet. Press ^R to refresh or ^A to connect a provider.".to_owned()
+                }
+            }
+        }
+    }
+
+    /// Open the unified `/model` picker across all providers.
+    pub(super) fn open_model_hub(&mut self) {
+        self.open_model_hub_query("");
+    }
+
+    /// Open the unified `/model` picker pre-filtered to `query`.
+    pub(super) fn open_model_hub_query(&mut self, query: &str) {
+        self.refresh_all_catalogs(false);
+        let hub = crate::model_hub::ModelHub::with_query(&self.settings, query);
+        self.model_hub = Some(hub);
+    }
+
+    /// Open the unified picker to assign a model to `role`.
+    pub(super) fn open_role_picker(&mut self, role: &str) {
+        self.refresh_all_catalogs(false);
+        self.model_hub = Some(crate::model_hub::ModelHub::assigning(&self.settings, role));
+    }
+
+    /// Open the unified picker scoped to a single provider.
+    pub(super) fn open_provider_models(&mut self, provider: &str) {
+        self.refresh_catalog(provider, false);
+        self.model_hub = Some(crate::model_hub::ModelHub::for_provider(&self.settings, provider));
+    }
+
+    /// Refresh catalogs for every configured provider in the background.
+    pub(super) fn refresh_all_catalogs(&mut self, force: bool) {
+        let ids: Vec<String> = self.settings.providers.keys().cloned().collect();
+        for id in ids {
+            self.refresh_catalog(&id, force);
+        }
+    }
+
+    /// Ask `provider` for its models in the background.
     pub(super) fn refresh_catalog(&mut self, provider: &str, force: bool) {
         use crate::model_hub::Catalog;
         let Some(config) = self.settings.providers.get(provider) else {
@@ -585,13 +443,9 @@ impl App {
         if !force && showing && !stale {
             return;
         }
-        // `try_current` rather than `spawn`: the app is also driven by
-        // synchronous tests, where there is no reactor to fetch on.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        // The session's own provider is resolved already, with a key given on
-        // the command line where there was one.
         let connection = if self.config.connection.provider == provider {
             self.config.connection.clone()
         } else {
@@ -612,112 +466,54 @@ impl App {
         });
     }
 
-    /// The catalog for whichever provider the hub is scoped to.
-    pub(super) fn hub_catalog(&self) -> &crate::model_hub::Catalog {
-        const IDLE: crate::model_hub::Catalog = crate::model_hub::Catalog::Idle;
-        self.model_hub
-            .as_ref()
-            .and_then(|hub| hub.scoped_provider())
-            .and_then(|id| self.catalogs.get(id))
-            .unwrap_or(&IDLE)
-    }
-
-    /// Make sure the provider under the sidebar cursor has a list on the way.
-    pub(super) fn enter_hub_scope(&mut self) {
-        let provider = self.model_hub.as_ref().and_then(|hub| hub.scoped_provider()).map(str::to_owned);
-        if let Some(provider) = provider {
-            self.refresh_catalog(&provider, false);
-        }
-    }
-
-    /// Switch the session to profile `name`, and make it the default.
-    pub(super) fn switch_profile(&mut self, name: &str) {
-        let previous = std::mem::replace(&mut self.settings.default_profile, name.to_owned());
-        let followed = std::mem::replace(&mut self.follows_profile, true);
+    /// Switch the session and default model to `reference` (`provider/model`).
+    pub(super) fn use_model(&mut self, reference: &str) {
+        let previous = self.settings.model.clone();
+        let previous_recent = self.settings.recent_models.clone();
+        self.settings.select_model(reference);
         match self.save_and_apply_settings() {
-            Ok(()) => self.status = format!("profile {name} · {}", self.config.model_ref()),
+            Ok(()) => self.status = format!("model: {}", self.config.model_ref()),
             Err(error) => {
-                self.settings.default_profile = previous;
-                self.follows_profile = followed;
-                self.status = format!("could not switch profile: {error:#}");
+                self.settings.model = previous;
+                self.settings.recent_models = previous_recent;
+                self.status = format!("could not switch model: {error:#}");
             }
         }
     }
 
-    /// Run `reference`: switch to the profile that runs it, or make one named
-    /// after it.
-    pub(super) fn use_model(&mut self, reference: &str) {
-        let (name, created) = match self.settings.profile_for(reference) {
-            Some(name) => (name.to_owned(), false),
-            None => (self.settings.add_profile(reference), true),
-        };
-        self.switch_profile(&name);
-        if created && self.config.profile == name {
-            self.status = format!("new profile {name} · /config tunes its limits");
-        } else if created {
-            self.settings.profiles.remove(&name);
-        }
-    }
-
-    /// Give `reference` to `role` of the active profile — `default` being the
-    /// profile's own model.
+    /// Assign `reference` to a background `role` (`aux`, `review`, `subagent`, `compaction`),
+    /// or `None` to inherit the fallback chain.
     pub(super) fn assign_role(&mut self, role: &str, reference: Option<String>) {
         let label = crate::roles::role(role).map_or(role, |role| role.label);
-        let result = self.active_profile_mut().map(|profile| profile.set_role_model(role, reference.clone()));
-        match result.and_then(|()| self.save_and_apply_settings()) {
+        self.settings.set_role_model(role, reference.clone());
+        match self.save_and_apply_settings() {
             Ok(()) => {
                 self.status = match reference {
                     Some(model) => format!("{label}: {model}"),
-                    None => format!("{label}: inherits again"),
+                    None => format!("{label}: inherits default"),
                 };
             }
             Err(error) => self.status = format!("could not save: {error:#}"),
         }
     }
 
-    /// Enter on the hub: step into a scope, switch to a profile, or use or
-    /// assign the model under the cursor.
+    /// Accept the highlighted model in the `/model` picker.
     pub(super) fn accept_model_hub(&mut self) {
-        use crate::model_hub::{Pane, Pick, Scope};
-        let Some(hub) = &self.model_hub else {
+        use crate::model_hub::Pick;
+        let Some(hub) = self.model_hub.clone() else {
             return;
         };
-        if hub.pane == Pane::Sidebar && !matches!(hub.current_scope(), Scope::AddProvider) {
-            if let Some(hub) = self.model_hub.as_mut() {
-                hub.pane = Pane::Body;
-                hub.reset_body();
-            }
-            self.enter_hub_scope();
+        let active_ref = self.hub_active_ref(&hub);
+        let list =
+            crate::model_hub::build_list(&self.settings, &self.catalogs, hub.current_filter(), &hub.search, &active_ref);
+        let Some(entry) = list.entries.get(hub.selected) else {
             return;
-        }
-        match hub.current_scope().clone() {
-            Scope::Separator => {}
-            Scope::AddProvider => {
-                self.model_hub = None;
-                self.open_provider_picker();
-            }
-            Scope::Profiles => {
-                let Some(row) = crate::model_hub::profile_rows(&self.settings).get(hub.selected).cloned() else {
-                    return;
-                };
-                self.model_hub = None;
-                self.switch_profile(&row.name);
-            }
-            Scope::Provider { id, .. } => {
-                let cards = self.hub_catalog().cards();
-                let Some(model) =
-                    crate::model_hub::filter(cards, &hub.search).get(hub.selected).map(|card| card.id.clone())
-                else {
-                    return;
-                };
-                let reference = crate::providers::join_ref(&id, &model);
-                let pick = hub.pick.clone();
-                self.model_hub = None;
-                match pick {
-                    Pick::Use => self.use_model(&reference),
-                    Pick::Assign(role) => self.assign_role(&role, Some(reference)),
-                }
-            }
+        };
+        let reference = entry.reference.clone();
+        self.model_hub = None;
+        match hub.pick {
+            Pick::Use => self.use_model(&reference),
+            Pick::Assign(role) => self.assign_role(&role, Some(reference)),
         }
     }
 }

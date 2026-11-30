@@ -507,7 +507,8 @@ impl ToolExecutor {
             };
             if wanted {
                 let suffix = if entry.file_type().is_some_and(|kind| kind.is_dir()) { "/" } else { "" };
-                results.push(format!("{}{suffix}", relative.display()));
+                let normalized = relative.to_string_lossy().replace('\\', "/");
+                results.push(format!("{normalized}{suffix}"));
                 if results.len() >= max_results {
                     results.push(format!("… output capped at {max_results} paths"));
                     break;
@@ -923,8 +924,22 @@ impl ToolExecutor {
         let code = status.code().map_or("signal".to_owned(), |code| code.to_string());
         let stdout = String::from_utf8_lossy(&stdout);
         let stderr = String::from_utf8_lossy(&stderr);
-        Ok(format!("exit: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"))
+        let hint = windows_cmd_hint(self.shell, &args.command, status.success());
+        Ok(format!("exit: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}{hint}"))
     }
+}
+
+/// When `cmd.exe` fails on a command with common Unix quoting traps (`'...'`,
+/// `$(...)`, heredocs `<<`, or `;` chaining), append a 1-line recovery hint so
+/// the model fixes it on the next try instead of looping on quoting retries.
+pub(crate) fn windows_cmd_hint(shell: Shell, command: &str, succeeded: bool) -> &'static str {
+    if succeeded || shell != Shell::Cmd {
+        return "";
+    }
+    if command.contains('\'') || command.contains("$(") || command.contains("<<") {
+        return "\nhint: cmd.exe treats single quotes literally and does not support $(...) or heredocs — use double quotes \"...\" and && chaining, or prefer read_file/edit_file/glob/grep.";
+    }
+    ""
 }
 
 /// A command's process group, killed whole if the command is abandoned before
@@ -1105,8 +1120,10 @@ impl Shell {
             }
             Self::Cmd => {
                 "Run a command in the workspace folder on this Windows machine. Commands run through cmd.exe \
-                 (`cmd /C`), not bash: write cmd syntax and Windows commands (dir, type, findstr, where), not Unix \
-                 ones."
+                 (`cmd /C`), not bash: use Windows commands (dir, type, findstr, where), chain with `&&` (not `;`), \
+                 and always use double quotes `\"...\"` rather than single quotes `'...'` (cmd.exe treats single \
+                 quotes as literal characters). Avoid multi-line scripts or heredocs; prefer read_file/edit_file/glob/grep \
+                 for file inspection and edits."
             }
             Self::PowerShell => {
                 "Run a command in the workspace folder on this Windows machine. Commands run through Windows \

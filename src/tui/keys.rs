@@ -324,23 +324,11 @@ pub(super) fn handle_click(app: &mut App, column: u16, row: u16) {
     if app.model_hub.is_some() {
         if let Some(index) = hub_scope {
             if let Some(hub) = app.model_hub.as_mut() {
-                hub.pane = crate::model_hub::Pane::Sidebar;
-                if hub.scope != index {
-                    hub.scope = index;
-                    hub.reset_body();
-                }
+                hub.select_filter(index);
             }
-            app.enter_hub_scope();
         } else if let Some(index) = hub_body {
-            // First click moves the cursor, second commits — the same
-            // two-step every other list in the interface uses, so a click
-            // never switches a model you were only pointing at.
-            let already = app
-                .model_hub
-                .as_ref()
-                .is_some_and(|hub| hub.selected == index && hub.pane == crate::model_hub::Pane::Body);
+            let already = app.model_hub.as_ref().is_some_and(|hub| hub.selected == index);
             if let Some(hub) = app.model_hub.as_mut() {
-                hub.pane = crate::model_hub::Pane::Body;
                 hub.selected = index;
             }
             if already {

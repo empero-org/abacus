@@ -51,6 +51,8 @@ const INSPECT_VERBS: &[&str] = &[
     "sleep", "true", "false", "test", "nm", "objdump", "readelf", "ldd", "strip", "size", "otool", "pytest", "tsc",
     "mypy", "ruff", "eslint", "shellcheck", "clippy-driver", "rustc", "rustfmt", "gofmt", "golangci-lint", "terraform",
     "helm", "kubectl",
+    // Windows cmd.exe & PowerShell read-only inspection verbs
+    "dir", "findstr", "where", "ver", "vol", "get-childitem", "get-content", "select-string", "get-location",
 ];
 
 /// Verbs that change the world. Never delegated to a classifier.
@@ -407,7 +409,17 @@ pub async fn review_action(
     let intent = user_intent(messages);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     intent.hash(&mut hasher);
-    let key = format!("{:x}\0{}\0{}", hasher.finish(), call.name, call.arguments);
+    // For bash, key on the normalized command rather than cosmetic description/timeout
+    // fields so re-running the same command with a different caption hits the cache.
+    let cache_args = if call.name == "bash"
+        && let Ok(val) = serde_json::from_str::<Value>(&call.arguments)
+        && let Some(cmd) = val["command"].as_str()
+    {
+        cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        call.arguments.clone()
+    };
+    let key = format!("{:x}\0{}\0{cache_args}", hasher.finish(), call.name);
     if let Some(known) = cache.review(&key) {
         return known;
     }
@@ -421,7 +433,7 @@ pub async fn review_action(
         workspace.display(),
         recent_calls(messages),
         call.name,
-        crate::text::clip(&arguments, 4_000, "\n… (cut)"),
+        crate::text::clip(&arguments, 2_000, "\n… (cut)"),
     );
     let request = vec![json!({"role": "system", "content": REVIEW_PROMPT}), json!({"role": "user", "content": data})];
     let review = match provider.ask(&request, &[], &AtomicBool::new(false)).await {
@@ -468,8 +480,8 @@ fn parse_review(answer: &str) -> Review {
 /// never by text it could have planted itself. The opening request and the
 /// latest messages are what matter, so those are what a long session keeps.
 pub fn user_intent(messages: &[Value]) -> String {
-    const KEEP_RECENT: usize = 8;
-    const EACH: usize = 1_500;
+    const KEEP_RECENT: usize = 4;
+    const EACH: usize = 600;
     let questions: HashMap<&str, String> = messages
         .iter()
         .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
@@ -557,7 +569,7 @@ fn recent_calls(messages: &[Value]) -> String {
     if calls.is_empty() {
         return "(none yet)".to_owned();
     }
-    calls[calls.len().saturating_sub(12)..].join("\n")
+    calls[calls.len().saturating_sub(6)..].join("\n")
 }
 
 const COMMAND_PROMPT: &str = "You decide whether a shell command is safe to run in a read-only \

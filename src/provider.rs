@@ -321,6 +321,19 @@ impl Provider {
         }
     }
 
+    /// A lightweight clone for AUTO-mode safety reviews: clears high reasoning
+    /// effort and caps output tokens to 256 so a one-line `ALLOW`/`BLOCK`
+    /// verdict returns in seconds rather than burning thousands of thinking
+    /// tokens on the main model.
+    pub fn for_review(&self) -> Provider {
+        Provider {
+            reasoning_effort: None,
+            max_output_tokens: Some(256),
+            anthropic_max_tokens: 256,
+            ..self.clone()
+        }
+    }
+
     /// A sibling on another provider. The ledger, session id and stream gate
     /// carry over — it is the same session — but everything learned about
     /// what the endpoint accepts starts over, since it was learned about this
