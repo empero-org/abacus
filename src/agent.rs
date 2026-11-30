@@ -97,6 +97,10 @@ pub enum AgentEvent {
         /// or the person declined it. `output` says why.
         refused: bool,
     },
+    /// Mid-turn balanced message snapshot emitted after each completed step so
+    /// front ends can persist partial-turn progress to disk before the turn
+    /// finishes (surviving crashes, kills, and hard aborts).
+    Checkpoint(Vec<Value>),
     Done {
         messages: Vec<Value>,
         reason: DoneReason,
@@ -695,16 +699,21 @@ async fn run_turn_inner(
                     .to_owned(),
             ));
         }
-        // Skip an assistant turn that produced nothing at all, which is what a
-        // cancel before the first token looks like.
-        if !completion.content.is_empty() || !completion.tool_calls.is_empty() {
-            messages.push(assistant_message(&completion.content, &completion.reasoning, &completion.tool_calls));
-        }
-        // A cancelled stream still produced (and was billed for) whatever it
-        // got through, so it is kept in history before the turn reports back.
-        if completion.cancelled || options.cancel.load(Ordering::Relaxed) {
+        // A cancelled stream still produced (and was billed for) whatever text
+        // it got through, so keep it in history — but drop incomplete/unexecuted
+        // tool_calls when cancelled mid-stream so the transcript never ends up
+        // with orphaned tool_calls that providers reject or strip on the next turn.
+        let cancelled = completion.cancelled || options.cancel.load(Ordering::Relaxed);
+        if cancelled {
+            if !completion.content.is_empty() || !completion.reasoning.is_empty() {
+                messages.push(assistant_message(&completion.content, &completion.reasoning, &[]));
+            }
             let _ = events.send(AgentEvent::Done { messages, reason: DoneReason::Interrupted });
             return;
+        }
+        // Skip an assistant turn that produced nothing at all.
+        if !completion.content.is_empty() || !completion.tool_calls.is_empty() {
+            messages.push(assistant_message(&completion.content, &completion.reasoning, &completion.tool_calls));
         }
         if completion.tool_calls.is_empty() {
             // The model wants to stop — but if steering arrived or a background
@@ -722,11 +731,19 @@ async fn run_turn_inner(
         let mut interrupted = false;
         for call in completion.tool_calls {
             // Between tools rather than mid-tool: a running command is left to
-            // finish so its result is recorded, and a second interrupt escalates
-            // to a hard abort on the caller's side.
-            if options.cancel.load(Ordering::Relaxed) {
+            // finish so its result is recorded. Any remaining unexecuted calls
+            // in this batch get an explicit interrupted tool result so the
+            // history stays balanced and the model sees everything that ran.
+            if interrupted || options.cancel.load(Ordering::Relaxed) {
                 interrupted = true;
-                break;
+                finish_tool(
+                    &call,
+                    "Interrupted by the user before this tool ran.".to_owned(),
+                    true,
+                    &mut messages,
+                    &events,
+                );
+                continue;
             }
             // `ask_user` belongs to the loop itself rather than to an
             // executor: it blocks the turn until the user answers, and does
@@ -845,6 +862,9 @@ async fn run_turn_inner(
             let _ = events.send(AgentEvent::Done { messages, reason: DoneReason::Interrupted });
             return;
         }
+        // Persist progress after every completed step so a crash or hard abort
+        // mid-turn never wipes earlier steps from the session.
+        let _ = events.send(AgentEvent::Checkpoint(messages.clone()));
         // Everything that arrived while those tools ran lands here, before the
         // next model call: the user's steering message and any background
         // worker that finished. Delivering between tool calls (rather than at

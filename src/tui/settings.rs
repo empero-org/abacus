@@ -61,7 +61,7 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
                 "Mode",
                 "AUTO: edits and inspection run, anything riskier is judged by the safety reviewer first. YOLO: everything runs. Shift+Tab switches one session.",
             ),
-            typed(ConfigKey::MaxSteps, "Maximum agent steps", "How many tool calls one turn may make before it stops."),
+            typed(ConfigKey::MaxSteps, "Steps per turn", "How many tool calls one turn may make before it stops."),
             typed(ConfigKey::ToolOutputLimit, "Tool output limit", "Characters of tool output kept before truncation."),
             typed(
                 ConfigKey::MaxTimers,
@@ -74,29 +74,19 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
                 "Allow this project's own plugins, hooks, and MCP servers to run.",
             ),
             toggled(
-                ConfigKey::TokenCompression,
-                "Token compression",
-                "Saves tokens: compacts sooner, keeps less recent history verbatim, and makes no draft calls.",
-            ),
-            toggled(
                 ConfigKey::IdleCompaction,
                 "Idle compaction",
                 "When a long session sits idle for about 4½ minutes, summarise it while the prompt cache is still warm, so the next message does not resend the whole history. Not for local servers.",
             ),
             toggled(
-                ConfigKey::OneStream,
-                "One stream",
-                "Serialize main and auxiliary upstream requests. Explicit subagents keep their own streams.",
+                ConfigKey::TokenCompression,
+                "Token compression",
+                "Saves tokens: compacts sooner, keeps less recent history verbatim, and makes no draft calls.",
             ),
             toggled(
-                ConfigKey::TraceLogging,
-                "Training traces",
-                "Append every model call to ~/.abacus/traces as JSONL for fine-tuning. Stays local.",
-            ),
-            toggled(
-                ConfigKey::WindowsShell,
-                "Windows shell",
-                "On Windows, what the bash tool runs commands through: cmd or PowerShell. The tool tells the model which, so it writes the right syntax. On macOS and Linux commands always run through bash.",
+                ConfigKey::AgentAdvanced,
+                "Advanced agent",
+                "One-stream request serialization, local training traces, and Windows shell choice.",
             ),
         ],
     ),
@@ -126,32 +116,17 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
         ],
     ),
     (
-        "Interface",
+        "General",
         &[
             toggled(
                 ConfigKey::Theme,
                 "Theme",
                 "Dark, light, auto, or a theme file from ~/.abacus/themes. `/theme export <name>` writes one to edit.",
             ),
-            toggled(
-                ConfigKey::Glyphs,
-                "Glyphs",
-                "Which glyph set to draw with. `nerd` needs a patched font installed, so it is never chosen for you.",
-            ),
             typed(
                 ConfigKey::ContentWidth,
                 "Content width",
                 "The widest the transcript and composer are drawn, in columns; a wider terminal centres them. `full` uses the whole terminal.",
-            ),
-            typed(
-                ConfigKey::ComposerRows,
-                "Input box height",
-                "How many lines the composer grows to before it scrolls.",
-            ),
-            toggled(
-                ConfigKey::VimMode,
-                "Vim keybindings",
-                "Esc enters normal mode in the composer instead of clearing it.",
             ),
             toggled(
                 ConfigKey::ShowThinking,
@@ -159,53 +134,75 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
                 "Show the model's reasoning, where the provider streams it apart from the answer. F3 toggles it.",
             ),
             toggled(
-                ConfigKey::TokenRate,
-                "Show tokens/second",
-                "Show a live generation rate while a turn runs. Estimated.",
-            ),
-            toggled(ConfigKey::Animations, "Animations", "Spinners and the wave on running tool calls."),
-            toggled(ConfigKey::Tooltips, "Welcome tips", "The guidance block on the welcome screen."),
-            toggled(
                 ConfigKey::DraftReplies,
                 "Draft next message",
                 "Predict a likely follow-up in the empty composer. One short model call per turn.",
             ),
-            toggled(
-                ConfigKey::CheckUpdates,
-                "Update reminder",
-                "Check GitHub daily for a newer version tag and say so. Never downloads anything.",
-            ),
-        ],
-    ),
-    (
-        "Privacy",
-        &[
-            toggled(ConfigKey::FeedbackEnabled, "Feedback", "Whether /feedback is available at all."),
-            toggled(
-                ConfigKey::FeedbackDiagnostics,
-                "Feedback diagnostics",
-                "Attach extension diagnostics to feedback. Never your transcript.",
-            ),
-            typed(ConfigKey::FeedbackEndpoint, "Feedback endpoint", "Where /feedback submissions are sent."),
             toggled(
                 ConfigKey::RemoteAutoShare,
                 "Auto-share sessions",
                 "While signed in to Abacus Sync, share each session live with your phone or browser once it has a prompt. /remote turns it off for one session.",
             ),
             toggled(
-                ConfigKey::AdvancedToml,
-                "Advanced configuration",
-                "Open the raw TOML for settings without a row here.",
+                ConfigKey::CheckUpdates,
+                "Update reminder",
+                "Check GitHub daily for a newer version tag and say so. Never downloads anything.",
+            ),
+            toggled(
+                ConfigKey::GeneralAdvanced,
+                "Advanced & privacy",
+                "Glyphs, vim mode, animations, feedback diagnostics, and raw config.toml editor.",
             ),
         ],
     ),
 ];
 
-/// Where the Model tab sits in [`SETTINGS`].
+/// Where each tab sits in [`SETTINGS`].
 pub(super) const MODEL_TAB: usize = 0;
-
-/// Where the Providers tab sits in [`SETTINGS`].
 pub(super) const PROVIDERS_TAB: usize = 1;
+pub(super) const AGENT_TAB: usize = 2;
+pub(super) const GENERAL_TAB: usize = 4;
+
+/// Power-user agent rows, hidden behind "Advanced agent" until expanded.
+pub(super) const AGENT_ADVANCED_FIELDS: &[Setting] = &[
+    toggled(
+        ConfigKey::OneStream,
+        "One stream",
+        "Serialize main and auxiliary upstream requests. Explicit subagents keep their own streams.",
+    ),
+    toggled(
+        ConfigKey::TraceLogging,
+        "Training traces",
+        "Append every model call to ~/.abacus/traces as JSONL for fine-tuning. Stays local.",
+    ),
+    toggled(
+        ConfigKey::WindowsShell,
+        "Windows shell",
+        "On Windows, what the bash tool runs commands through: cmd or PowerShell. On macOS and Linux commands always run through bash.",
+    ),
+];
+
+/// Terminal-specific & privacy rows, hidden behind "Advanced & privacy" until expanded.
+pub(super) const GENERAL_ADVANCED_FIELDS: &[Setting] = &[
+    toggled(
+        ConfigKey::Glyphs,
+        "Glyphs",
+        "Which glyph set to draw with. `nerd` needs a patched font installed, so it is never chosen for you.",
+    ),
+    typed(ConfigKey::ComposerRows, "Input box height", "How many lines the composer grows to before it scrolls."),
+    toggled(ConfigKey::VimMode, "Vim keybindings", "Esc enters normal mode in the composer instead of clearing it."),
+    toggled(ConfigKey::TokenRate, "Show tokens/second", "Show a live generation rate while a turn runs. Estimated."),
+    toggled(ConfigKey::Animations, "Animations", "Spinners and the wave on running tool calls."),
+    toggled(ConfigKey::Tooltips, "Welcome tips", "The guidance block on the welcome screen."),
+    toggled(ConfigKey::FeedbackEnabled, "Feedback", "Whether /feedback is available at all."),
+    toggled(
+        ConfigKey::FeedbackDiagnostics,
+        "Feedback diagnostics",
+        "Attach extension diagnostics to feedback. Never your transcript.",
+    ),
+    typed(ConfigKey::FeedbackEndpoint, "Feedback endpoint", "Where /feedback submissions are sent."),
+    toggled(ConfigKey::AdvancedToml, "Edit raw config.toml", "Open the raw TOML for settings without a row here."),
+];
 
 /// Per-model power-user overrides, hidden behind the "Advanced overrides" toggle
 /// on the Model tab until expanded.
@@ -413,7 +410,10 @@ impl App {
         if argument == "raw" {
             return self.open_raw_config();
         }
-        let tab = SETTINGS.iter().position(|(name, _)| name.to_ascii_lowercase() == argument).unwrap_or(0);
+        let tab = match argument.as_str() {
+            "interface" | "privacy" => GENERAL_TAB,
+            other => SETTINGS.iter().position(|(name, _)| name.to_ascii_lowercase() == other).unwrap_or(0),
+        };
         self.open_config_tab(tab);
     }
 
@@ -480,6 +480,10 @@ impl App {
                 }
                 rows.push(ConfigRow::Setting(s));
             }
+        } else if panel.tab == AGENT_TAB && panel.show_advanced {
+            rows.extend(AGENT_ADVANCED_FIELDS.iter().map(ConfigRow::Setting));
+        } else if panel.tab == GENERAL_TAB && panel.show_advanced {
+            rows.extend(GENERAL_ADVANCED_FIELDS.iter().map(ConfigRow::Setting));
         }
         rows
     }
@@ -686,7 +690,10 @@ impl App {
             return Ok(());
         }
         match key {
-            ConfigKey::ModelAdvanced | ConfigKey::ProviderAdvanced => {
+            ConfigKey::ModelAdvanced
+            | ConfigKey::ProviderAdvanced
+            | ConfigKey::AgentAdvanced
+            | ConfigKey::GeneralAdvanced => {
                 if let Some(panel) = &mut self.config_panel {
                     panel.show_advanced = !panel.show_advanced;
                 }
@@ -1105,6 +1112,20 @@ impl App {
                     "▾ hide".to_owned()
                 } else {
                     "▸ show (protocol, headers, body, extra models)".to_owned()
+                }
+            }
+            ConfigKey::AgentAdvanced => {
+                if expanded {
+                    "▾ hide".to_owned()
+                } else {
+                    "▸ show (one stream, training traces, windows shell)".to_owned()
+                }
+            }
+            ConfigKey::GeneralAdvanced => {
+                if expanded {
+                    "▾ hide".to_owned()
+                } else {
+                    "▸ show (glyphs, vim, animations, feedback, raw TOML)".to_owned()
                 }
             }
             ConfigKey::ContextWindow => match overrides.context_window {

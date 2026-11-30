@@ -329,6 +329,13 @@ impl Provider {
         Provider { reasoning_effort: None, max_output_tokens: Some(256), anthropic_max_tokens: 256, ..self.clone() }
     }
 
+    /// A fast clone for inline editor tab-autocomplete (`code/complete`):
+    /// clears reasoning effort and caps output tokens to 128 so ghost-text
+    /// completions stay sub-second.
+    pub fn for_completion(&self) -> Provider {
+        Provider { reasoning_effort: None, max_output_tokens: Some(128), anthropic_max_tokens: 128, ..self.clone() }
+    }
+
     /// A sibling on another provider. The ledger, session id and stream gate
     /// carry over — it is the same session — but everything learned about
     /// what the endpoint accepts starts over, since it was learned about this

@@ -889,6 +889,7 @@ impl App {
                 let limit = params["limit"].as_u64().map_or(20, |limit| limit.clamp(1, 200) as usize);
                 Ok(json!({"files": crate::context::search_files(&self.config.workspace, query, limit)}))
             }
+            "code/complete" => self.complete_code(&params).await,
             "thread/compact" => {
                 self.require_idle()?;
                 let before = self.thread.messages.len();
@@ -1035,6 +1036,7 @@ impl App {
                 "favorites": self.settings.favorites,
                 "recentModels": self.settings.recent_models,
                 "roles": self.settings.roles,
+                "projectTrusted": self.settings.trust.contains(&self.config.workspace),
                 "baseUrl": self.config.connection.base_url,
                 "workspace": self.config.workspace,
                 "mode": self.mode().label().to_ascii_lowercase(),
@@ -1237,6 +1239,81 @@ impl App {
                 self.settings.save(&self.config.paths)?;
                 self.config.shell = crate::tools::Shell::resolve(shell);
             }
+            "token_compression" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("token_compression must be true or false"))?;
+                self.settings.agent.token_compression = enabled;
+                self.settings.save(&self.config.paths)?;
+                self.config.token_compression = enabled;
+            }
+            "one_stream" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("one_stream must be true or false"))?;
+                self.settings.agent.one_stream = enabled;
+                self.settings.save(&self.config.paths)?;
+                self.config.one_stream = enabled;
+            }
+            "trace_enabled" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("trace_enabled must be true or false"))?;
+                self.settings.trace.enabled = enabled;
+                self.settings.save(&self.config.paths)?;
+                self.config.trace_enabled = enabled;
+            }
+            "project_trust" => {
+                let trusted = value.as_bool().ok_or_else(|| anyhow!("project_trust must be true or false"))?;
+                self.settings.trust.set(&self.config.workspace, trusted);
+                self.settings.save(&self.config.paths)?;
+            }
+            "search_enabled" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("search_enabled must be true or false"))?;
+                self.settings.search.enabled = enabled;
+                self.settings.save(&self.config.paths)?;
+                self.config.web_search = self.settings.search.resolve();
+            }
+            "search_backend" => {
+                use crate::web::SearchBackend;
+                let backend = match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+                    Some("auto") => SearchBackend::Auto,
+                    Some("searxng") => SearchBackend::Searxng,
+                    Some("brave") => SearchBackend::Brave,
+                    Some("firecrawl") => SearchBackend::Firecrawl,
+                    _ => return Err(anyhow!("search_backend must be auto, searxng, brave, or firecrawl")),
+                };
+                self.settings.search.backend = backend;
+                self.settings.save(&self.config.paths)?;
+                self.config.web_search = self.settings.search.resolve();
+            }
+            "search_instance_url" => {
+                let url = value.as_str().map(|s| s.trim().trim_end_matches('/').to_owned()).filter(|s| !s.is_empty());
+                if let Some(ref u) = url
+                    && !u.starts_with("http://")
+                    && !u.starts_with("https://")
+                {
+                    return Err(anyhow!("SearXNG URL must start with http:// or https://"));
+                }
+                self.settings.search.instance_url = url;
+                self.settings.save(&self.config.paths)?;
+                self.config.web_search = self.settings.search.resolve();
+            }
+            "search_api_key_env" => {
+                let env_name = value.as_str().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                self.settings.search.api_key_env = env_name;
+                self.settings.save(&self.config.paths)?;
+                self.config.web_search = self.settings.search.resolve();
+            }
+            "show_thinking" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("show_thinking must be true or false"))?;
+                self.settings.ui.show_thinking = enabled;
+                self.settings.save(&self.config.paths)?;
+            }
+            "draft_replies" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("draft_replies must be true or false"))?;
+                self.settings.ui.draft_replies = enabled;
+                self.settings.save(&self.config.paths)?;
+            }
+            "remote_auto_share" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("remote_auto_share must be true or false"))?;
+                self.settings.remote.auto_share = enabled;
+                self.settings.save(&self.config.paths)?;
+            }
             other => return Err(anyhow!("`{other}` is not a writable key")),
         }
         Ok(self.config_state())
@@ -1321,6 +1398,14 @@ impl App {
             "toolOutputLimit": self.config.tool_output_limit,
             "maxTimers": self.config.max_timers,
             "windowsShell": self.settings.agent.windows_shell.label(),
+            "tokenCompression": self.settings.agent.token_compression,
+            "oneStream": self.settings.agent.one_stream,
+            "traceEnabled": self.settings.trace.enabled,
+            "projectTrusted": self.settings.trust.contains(&self.config.workspace),
+            "search": self.settings.search,
+            "showThinking": self.settings.ui.show_thinking,
+            "draftReplies": self.settings.ui.draft_replies,
+            "remoteAutoShare": self.settings.remote.auto_share,
         })
     }
 
@@ -1358,6 +1443,41 @@ impl App {
         notify("thread/model/updated", state.clone());
         notify("thread/profile/updated", state);
         Ok(())
+    }
+
+    /// Cursor-style inline code autocomplete (`code/complete`): uses the fast
+    /// auxiliary model (or main model with minimal effort + 128-token cap) to
+    /// predict the exact insertion at `<CURSOR>`.
+    async fn complete_code(&self, params: &Value) -> Result<Value> {
+        if !self.config.is_configured() {
+            return Ok(json!({"completion": ""}));
+        }
+        let path = params["path"].as_str().unwrap_or("");
+        let language = params["language"].as_str().unwrap_or("");
+        let raw_prefix = params["prefix"].as_str().unwrap_or("");
+        let raw_suffix = params["suffix"].as_str().unwrap_or("");
+        if raw_prefix.trim().is_empty() && raw_suffix.trim().is_empty() {
+            return Ok(json!({"completion": ""}));
+        }
+        // Keep the FIM window bounded so latency stays sub-second.
+        let prefix: String = {
+            let chars: Vec<char> = raw_prefix.chars().collect();
+            let start = chars.len().saturating_sub(4_000);
+            chars[start..].iter().collect()
+        };
+        let suffix: String = raw_suffix.chars().take(1_500).collect();
+
+        let system = "You are an inline code completion engine. Predict the exact code to insert at <CURSOR> so the prefix and suffix join cleanly. Output ONLY the raw code to insert — no markdown fences, no explanations, no surrounding prose, and do not repeat code already in the prefix or suffix. If no completion is appropriate, output an empty string.";
+        let user = format!("File: {path}\nLanguage: {language}\n\n{prefix}<CURSOR>{suffix}");
+        let messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": user})];
+        let fast = self.provider.for_role(self.config.roles.aux.as_ref()).for_completion();
+        let cancel = AtomicBool::new(false);
+        let completion =
+            match tokio::time::timeout(std::time::Duration::from_secs(6), fast.ask(&messages, &[], &cancel)).await {
+                Ok(Ok(reply)) if !reply.cancelled => clean_code_completion(&reply.content, &suffix),
+                _ => String::new(),
+            };
+        Ok(json!({"completion": completion}))
     }
 
     /// Unified model catalog across all configured providers (or `only` one).
@@ -2178,6 +2298,10 @@ impl App {
                     }
                 }));
                 self.pending_questions.insert(id, request.respond);
+            }
+            AgentEvent::Checkpoint(messages) => {
+                self.thread.messages = messages;
+                self.persist();
             }
             AgentEvent::Done { messages, reason } => {
                 self.thread.messages = messages;
@@ -3093,6 +3217,30 @@ fn history_items(messages: &[Value]) -> Vec<Value> {
     items
 }
 
+/// Strip `<think>` blocks, accidental markdown code fences, and trailing
+/// overlap with `suffix` from an inline code completion reply.
+fn clean_code_completion(raw: &str, suffix: &str) -> String {
+    let mut text = raw;
+    if let Some(end) = text.rfind("</think>") {
+        text = &text[end + "</think>".len()..];
+    }
+    let trimmed = text.trim_matches('\r');
+    let unwrapped = if let Some(rest) = trimmed.trim_start().strip_prefix("```") {
+        let body = rest.split_once('\n').map_or(rest, |(_, body)| body);
+        body.trim_end().strip_suffix("```").unwrap_or(body).trim_end_matches('\n')
+    } else {
+        trimmed.trim_start_matches('\n').trim_end_matches('\n')
+    };
+    if unwrapped.trim().is_empty() {
+        return String::new();
+    }
+    let suffix_head = suffix.lines().next().unwrap_or("").trim();
+    if !suffix_head.is_empty() && unwrapped.ends_with(suffix_head) {
+        return unwrapped[..unwrapped.len() - suffix_head.len()].to_owned();
+    }
+    unwrapped.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3501,5 +3649,12 @@ mod tests {
             goal_item(goal.snapshot()),
             json!({"objective": "Ship the parser", "status": "paused", "iterations": 1, "note": "waiting on review"})
         );
+    }
+
+    #[test]
+    fn clean_code_completion_strips_thinking_fences_and_suffix_overlap() {
+        assert_eq!(clean_code_completion("<think>hmm</think>\n```ts\nreturn a + b;\n```", ""), "return a + b;");
+        assert_eq!(clean_code_completion("x + 1);", ");\n}"), "x + 1");
+        assert_eq!(clean_code_completion("   \n  ", ""), "");
     }
 }

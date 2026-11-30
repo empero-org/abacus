@@ -304,6 +304,7 @@ enum ConfigKey {
     ProjectTrust,
     TokenCompression,
     IdleCompaction,
+    AgentAdvanced,
     OneStream,
     TraceLogging,
     WindowsShell,
@@ -312,23 +313,23 @@ enum ConfigKey {
     SearchBackend,
     SearchInstanceUrl,
     SearchApiKeyEnv,
-    // Interface tab.
+    // General tab.
     Theme,
-    Glyphs,
     ContentWidth,
+    ShowThinking,
+    DraftReplies,
+    RemoteAutoShare,
+    CheckUpdates,
+    GeneralAdvanced,
+    Glyphs,
     ComposerRows,
     VimMode,
-    ShowThinking,
     TokenRate,
     Animations,
     Tooltips,
-    DraftReplies,
-    CheckUpdates,
-    // Privacy tab.
     FeedbackEnabled,
     FeedbackDiagnostics,
     FeedbackEndpoint,
-    RemoteAutoShare,
     AdvancedToml,
 }
 
@@ -346,6 +347,8 @@ fn settings() -> impl Iterator<Item = &'static Setting> {
         .iter()
         .flat_map(|(_, rows)| rows.iter())
         .chain(MODEL_ADVANCED_FIELDS.iter())
+        .chain(AGENT_ADVANCED_FIELDS.iter())
+        .chain(GENERAL_ADVANCED_FIELDS.iter())
         .chain(PROVIDER_FIELDS.iter())
         .chain(PROVIDER_ADVANCED_FIELDS.iter())
 }
@@ -1790,6 +1793,11 @@ impl App {
                     }
                     self.group_exploration();
                     self.status = "thinking".to_owned();
+                }
+                AgentEvent::Checkpoint(messages) => {
+                    self.messages = messages;
+                    self.ctx_chars = message_chars(&self.messages);
+                    self.persist_session();
                 }
                 AgentEvent::Done { messages, reason } => {
                     self.messages = messages;

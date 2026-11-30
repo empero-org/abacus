@@ -393,6 +393,7 @@ impl Bridge {
             AgentEvent::TraceFailed { error } => {
                 self.notice(&format!("Trace capture stopped: {error}"), Level::Warning)
             }
+            AgentEvent::Checkpoint(_) => {}
             AgentEvent::Done { reason, .. } => {
                 let reason = match reason {
                     TurnEnd::Complete => DoneReason::Complete,

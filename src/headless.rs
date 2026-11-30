@@ -168,6 +168,13 @@ pub async fn run(
                     emit(json!({"type": "tool.finished", "tool": name, "output": output, "refused": refused}))?;
                 }
             }
+            AgentEvent::Checkpoint(messages) => {
+                final_messages = messages;
+                if let (Some(session), Some(store)) = (session.as_mut(), &store) {
+                    session.update_messages(final_messages.clone());
+                    let _ = store.save(session);
+                }
+            }
             AgentEvent::Done { messages, .. } => {
                 final_messages = messages;
                 // The model ended its turn to be woken by a timer it set: the
