@@ -18,16 +18,10 @@ env:
 jobs:
   check:
     uses: ./.github/workflows/ci.yml
-
-  # The one platform a release is for that CI has no machine for.
-  test-intel-mac:
-    runs-on: macos-15-intel
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
+    with:
+      # An Intel Mac, which CI on main has none of, in place of the arm64 one:
+      # a release must not wait for a machine GitHub may not have (see below).
+      os: '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel", "windows-latest"]'
 
   build:
     strategy:
@@ -88,7 +82,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [check, test-intel-mac, build]
+    needs: [check, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

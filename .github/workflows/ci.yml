@@ -6,6 +6,10 @@ on:
     branches: ["**"]
   pull_request:
   workflow_call:
+    inputs:
+      os:
+        description: The machines to check on, as a JSON list
+        type: string
 
 permissions:
   contents: read
@@ -38,7 +42,7 @@ jobs:
       # One platform failing does not hide what the others say.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
