@@ -37,6 +37,26 @@ The goal keeps going until one of these happens:
 A turn that fails (the provider refused it, say) doesn't start another turn
 either. Send a message, or `/goal resume` after a pause, to carry on.
 
+## Have the result checked
+
+A model marking its own work complete is not always right. Turn on **Goal audit**
+in `/config` → Agent, or set it in `config.toml`:
+
+```toml
+[agent]
+goal_audit = true
+```
+
+When the agent calls the goal complete, a second agent that did not do the work
+now looks first. It can read your files but change nothing, and answers with PASS
+or FAIL and its reasons. On a FAIL the goal stays active and the agent gets the
+list of what is missing. Three failed checks in a row pause the goal, so you can
+have a look yourself. If the check itself cannot run, the goal completes and
+Abacus says it was not checked.
+
+It costs a second agent's tokens each time. The `audit` role picks its model, and
+a different model from the one doing the work tends to notice more.
+
 ## Commands
 
 | Command | Action |
