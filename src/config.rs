@@ -402,6 +402,8 @@ pub struct RoleTargets {
     pub compaction: Option<Target>,
     /// The auto-mode reviewer. Unassigned it uses the `aux` model.
     pub review: Option<Target>,
+    /// Who checks a finished goal. Unassigned it uses the `subagent` model.
+    pub audit: Option<Target>,
 }
 
 #[derive(Debug, Clone)]
@@ -442,6 +444,9 @@ pub struct Config {
     /// Summarise a long session that sits idle while its prompt cache is
     /// still warm (see [`Config::compacts_when_idle`]).
     pub idle_compaction: bool,
+    /// Have a goal the agent says is met checked by an agent that did not do
+    /// the work (see [`crate::subagent::SubagentRuntime::audit_goal`]).
+    pub goal_audit: bool,
     /// A conversation rather than work on the workspace: a chat's own system
     /// prompt and tools (see `abacus app-server --chat`).
     pub chat: bool,
@@ -474,6 +479,7 @@ impl Config {
             one_stream: false,
             prompt_cache: true,
             idle_compaction: true,
+            goal_audit: false,
             chat: false,
             paths,
         }
@@ -562,6 +568,7 @@ impl Config {
         self.one_stream = settings.agent.one_stream;
         self.prompt_cache = settings.agent.prompt_cache;
         self.idle_compaction = settings.agent.idle_compaction;
+        self.goal_audit = settings.agent.goal_audit;
     }
 
     /// Whether a long session that goes quiet is compacted before the person
@@ -615,6 +622,7 @@ impl Config {
             subagent: role("subagent"),
             compaction: role("compaction"),
             review: role("review"),
+            audit: role("audit"),
         };
     }
 
@@ -1582,6 +1590,11 @@ pub struct AgentSettings {
     /// history again at full price. Claude Code's `idleCompaction`.
     #[serde(default = "yes")]
     pub idle_compaction: bool,
+    /// Before a goal the agent calls complete counts as complete, have a
+    /// read-only agent that did not do the work check it against the
+    /// workspace. Off by default: it is a second agent's worth of tokens.
+    #[serde(default)]
+    pub goal_audit: bool,
     /// What the `bash` tool runs commands through on Windows. Elsewhere it is
     /// always bash (or sh, where there is no bash).
     #[serde(default)]
@@ -1679,6 +1692,7 @@ impl Default for AgentSettings {
             one_stream: false,
             prompt_cache: true,
             idle_compaction: true,
+            goal_audit: false,
             windows_shell: WindowsShell::default(),
         }
     }

@@ -336,6 +336,10 @@ pub struct TurnOptions {
     /// session, so it is the last thing to move onto something cheap. The role
     /// exists so that stays a decision rather than a hardcode.
     pub summariser: Option<Target>,
+    /// The model that checks a finished goal, when `goal_audit` is on.
+    pub audit: Option<Target>,
+    /// Whether a goal the model marks complete is checked first.
+    pub goal_audit: bool,
     /// Mid-turn arrivals — user steering, finished background workers, and
     /// messages from other sessions — drained between tool calls.
     pub injections: InjectionQueue,
@@ -390,6 +394,8 @@ impl TurnOptions {
             review: None,
             subagent: None,
             summariser: None,
+            audit: None,
+            goal_audit: false,
             injections: Default::default(),
             timers: Default::default(),
             max_timers: 0,
@@ -416,6 +422,8 @@ impl TurnOptions {
             review: config.roles.review.clone(),
             subagent: config.roles.subagent.clone(),
             summariser: config.roles.compaction.clone(),
+            audit: config.roles.audit.clone(),
+            goal_audit: config.goal_audit,
             chat: config.chat,
             max_timers: config.max_timers,
             ..Self::bare(config.workspace.clone(), services)
@@ -531,12 +539,86 @@ pub fn run_turn(
     options: TurnOptions,
     events: mpsc::UnboundedSender<AgentEvent>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-    Box::pin(run_turn_inner(provider, messages, options, events))
+    Box::pin(CAUGHT.scope((), async move {
+        let mut messages = messages;
+        let turn = run_turn_inner(provider, &mut messages, options, events.clone());
+        if let Some(what) = panic_of(turn).await {
+            // What the turn had done so far is kept, with an answer for the
+            // call it died in.
+            crate::session::repair_messages(&mut messages);
+            let error = format!(
+                "Abacus hit a bug and had to end this turn ({what}). What it had done so far is kept: send a message \
+                 to carry on. Please report it."
+            );
+            let _ = events.send(AgentEvent::Failed { error, messages });
+        }
+    }))
 }
 
+/// Run `turn`, and say what it panicked with if it did. A bug in one tool must
+/// not leave the turn open: every front end waits for its end, and would show
+/// the agent working forever.
+async fn panic_of(turn: impl Future<Output = ()>) -> Option<String> {
+    use futures_util::FutureExt as _;
+    let panic = std::panic::AssertUnwindSafe(turn).catch_unwind().await.err()?;
+    let what = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    Some(what.to_owned())
+}
+
+tokio::task_local! {
+    /// Set while a turn runs, whose panics [`run_turn`] catches.
+    static CAUGHT: ();
+}
+
+/// Run part of a turn on another thread: a panic there is the turn's too.
+pub fn caught<T>(work: impl FnOnce() -> T) -> T {
+    CAUGHT.sync_scope((), work)
+}
+
+/// Whether the code running now is a turn, which survives a panic: it ends as
+/// a failed turn, not as the end of the process. For panic hooks.
+pub fn panic_is_caught() -> bool {
+    CAUGHT.try_with(|()| ()).is_ok()
+}
+
+/// How the result of a call the person's Stop cut short begins.
+pub const STOPPED: &str = "Stopped by the user";
+
+/// `work`, or `None` as soon as the person stops the turn. Dropping the work
+/// is what stops it: a command's processes are killed with it.
+async fn unless_stopped<T>(cancel: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        done = work => Some(done),
+        () = crate::provider::wait_for_cancel(cancel) => None,
+    }
+}
+
+/// Whether Stop waits for this tool: it is done within moments, and cut off
+/// halfway it would leave half a change, or one the undo journal never saw.
+fn finishes_when_stopped(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file"
+            | "write_file"
+            | "apply_patch"
+            | "delete_file"
+            | "move_file"
+            | "git_commit"
+            | "skill_create"
+            | "skill_update"
+    )
+}
+
+/// One turn. `messages` is the caller's, so what the turn did survives it
+/// ending any way but by saying so.
 async fn run_turn_inner(
     provider: Provider,
-    mut messages: Vec<Value>,
+    messages: &mut Vec<Value>,
     options: TurnOptions,
     events: mpsc::UnboundedSender<AgentEvent>,
 ) {
@@ -563,6 +645,7 @@ async fn run_turn_inner(
         .with_outside_reads(outside_reads.clone())
         .with_journal(options.journal.clone());
     let mut specs = turn_tool_specs(&options);
+    let mut handles_offered = !options.handles.is_empty();
     let subagents = SubagentRuntime::for_turn(delegate, &options);
     let mut repeated_calls: HashMap<String, usize> = HashMap::new();
     let mut ledger = VerificationLedger::new(&options.workspace);
@@ -572,8 +655,14 @@ async fn run_turn_inner(
     let safety = options.safety.clone();
     // Best-effort: count this turn against the active goal's progress metric.
     let _ = options.goal.increment_iteration();
+    let toolbox = Toolbox { options: &options, tools: &tools, subagents: &subagents, aux: &aux, events: &events };
 
     for _ in 0..options.max_steps {
+        // `handle_*` is offered from the first payload that was bound on.
+        if !handles_offered && !options.handles.is_empty() {
+            handles_offered = true;
+            specs = turn_tool_specs(&options);
+        }
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
         let event_forwarder = events.clone();
         let forward = tokio::spawn(async move {
@@ -597,18 +686,23 @@ async fn run_turn_inner(
         // written from inside the live context, reusing its cached prefix
         // instead of paying full price for a freshly serialised copy of the
         // history at the very moment that history is largest.
+        let held = message_chars(messages);
         crate::compaction::compact(
             &crate::compaction::Summariser {
                 provider: &summariser,
                 in_context: summariser.model() == provider.model(),
                 tools: &specs,
             },
-            &mut messages,
+            messages,
             &options.compaction,
             &options.compaction_budget,
             &options.cancel,
         )
         .await;
+        // What compaction cleared, the model has to be able to read again.
+        if message_chars(messages) < held {
+            ledger.forget();
+        }
 
         // Bounded retry of empty (content + tool_calls) completions. Empty
         // completions happen for benign reasons (stream hiccup, post-
@@ -618,9 +712,9 @@ async fn run_turn_inner(
         // re-hit the provider; compaction and delta-forwarding happen once.
         const EMPTY_COMPLETION_RETRY_LIMIT: usize = 2;
         let mut empty_retries: usize = 0;
-        sync_session_context(&mut messages, &options);
+        sync_session_context(messages, &options);
         // The history as the model reads it, which is what the trace records.
-        let mut provider_messages = crate::compaction::without_markers(&messages).into_owned();
+        let mut provider_messages = crate::compaction::without_markers(messages).into_owned();
         let completion = loop {
             let completion =
                 match provider.complete(&provider_messages, &specs, delta_tx.clone(), &options.cancel).await {
@@ -631,6 +725,7 @@ async fn run_turn_inner(
                         // turn hangs on "connecting" instead of reporting.
                         drop(delta_tx);
                         let _ = forward.await;
+                        let messages = std::mem::take(messages);
                         let _ = events.send(AgentEvent::Failed { error: format!("{error:#}"), messages });
                         return;
                     }
@@ -647,6 +742,7 @@ async fn run_turn_inner(
                     // pushing a meaningless empty assistant message into history.
                     drop(delta_tx);
                     let _ = forward.await;
+                    let messages = std::mem::take(messages);
                     let _ = events.send(AgentEvent::Done { messages, reason: DoneReason::Complete });
                     return;
                 }
@@ -654,8 +750,8 @@ async fn run_turn_inner(
                 // to recover from a transient stream hiccup, then rebuild the
                 // message list in case compaction or context state changed.
                 tokio::time::sleep(std::time::Duration::from_millis(500 * empty_retries as u64)).await;
-                sync_session_context(&mut messages, &options);
-                provider_messages = crate::compaction::without_markers(&messages).into_owned();
+                sync_session_context(messages, &options);
+                provider_messages = crate::compaction::without_markers(messages).into_owned();
                 continue;
             }
             break completion;
@@ -708,6 +804,7 @@ async fn run_turn_inner(
             if !completion.content.is_empty() || !completion.reasoning.is_empty() {
                 messages.push(assistant_message(&completion.content, &completion.reasoning, &[]));
             }
+            let messages = std::mem::take(messages);
             let _ = events.send(AgentEvent::Done { messages, reason: DoneReason::Interrupted });
             return;
         }
@@ -721,28 +818,30 @@ async fn run_turn_inner(
             // not seen. Deliver it and keep going rather than ending a turn
             // that is about to be immediately restarted.
             if !options.injections.is_empty() {
-                deliver_injections(&options, &mut messages, &events);
+                deliver_injections(&options, messages, &events);
                 continue;
             }
+            let messages = std::mem::take(messages);
             let _ = events.send(AgentEvent::Done { messages, reason: DoneReason::Complete });
             return;
         }
 
         let mut interrupted = false;
+        // Reads wait here for the ones after them, to run together. Whatever
+        // else comes first runs them, so everything still lands in the order
+        // the model asked for it.
+        let mut reads: Vec<Read> = Vec::new();
         for call in completion.tool_calls {
-            // Between tools rather than mid-tool: a running command is left to
-            // finish so its result is recorded. Any remaining unexecuted calls
-            // in this batch get an explicit interrupted tool result so the
-            // history stays balanced and the model sees everything that ran.
-            if interrupted || options.cancel.load(Ordering::Relaxed) {
-                interrupted = true;
-                finish_tool(
-                    &call,
-                    "Interrupted by the user before this tool ran.".to_owned(),
-                    true,
-                    &mut messages,
-                    &events,
-                );
+            // Every call the model made gets an answer, those Stop kept from
+            // running too: the history stays balanced, and the model sees what
+            // ran and what did not.
+            interrupted = interrupted || options.cancel.load(Ordering::Relaxed);
+            let together = !interrupted && reads_together(&call, &options.services);
+            if !together {
+                interrupted |= !toolbox.run_reads(&mut reads, &mut ledger, messages).await;
+            }
+            if interrupted {
+                finish_tool(&call, not_run(), true, messages, &events);
                 continue;
             }
             // `ask_user` belongs to the loop itself rather than to an
@@ -750,17 +849,19 @@ async fn run_turn_inner(
             // not count under the repeat-call heuristic.
             if call.name == "ask_user" {
                 let answer = if options.can_ask {
-                    request_user_question(&call, &events).await.map(|answer| answer.describe())
+                    unless_stopped(&options.cancel, request_user_question(&call, &events)).await
                 } else {
-                    Err(anyhow::anyhow!(
+                    Some(Err(anyhow::anyhow!(
                         "nobody can answer questions in this run. Decide for yourself, and say what you assumed."
-                    ))
+                    )))
                 };
-                finish_tool(&call, crate::tools::reply(answer), false, &mut messages, &events);
+                interrupted = answer.is_none();
+                let output = match answer {
+                    Some(answer) => crate::tools::reply(answer.map(|answer| answer.describe())),
+                    None => format!("{STOPPED}, who did not answer the question."),
+                };
+                finish_tool(&call, output, interrupted, messages, &events);
                 continue;
-            }
-            if let Some(description) = call.description() {
-                let _ = events.send(AgentEvent::ToolDescribed { name: call.name.clone(), description });
             }
 
             // The repeat-blocker exists to break mutation loops. Inspection is
@@ -786,79 +887,87 @@ async fn run_turn_inner(
                 yolo,
                 can_ask: options.can_ask,
             };
-            let path_refusal = judge.refuse_read(&call, &outside_reads).await;
-            let refusal = if loop_blocked {
-                Some(
-                    "Blocked: the same tool call was requested three times. Change the approach before retrying."
-                        .to_owned(),
-                )
-            } else if path_refusal.is_some() {
-                path_refusal
-            } else if !requires_approval || is_read_only(&call) {
-                None
-            } else if options.read_only {
-                (!judge.command_only_inspects(&call).await).then(|| {
-                    "Blocked: this task is read-only. Inspect freely — read, search, build, test — but nothing \
-                     that changes files or state will run."
-                        .to_owned()
-                })
-            } else if yolo {
-                None
-            } else {
-                review_call(&call, &messages, &options, &judge, &tools, &events).await
+            // Deciding can take a model's judgement or the person's answer, and
+            // Stop waits for neither.
+            let decision = unless_stopped(&options.cancel, async {
+                let path_refusal = judge.refuse_read(&call, &outside_reads).await;
+                if loop_blocked {
+                    Some(
+                        "Blocked: the same tool call was requested three times. Change the approach before retrying."
+                            .to_owned(),
+                    )
+                } else if path_refusal.is_some() {
+                    path_refusal
+                } else if !requires_approval || is_read_only(&call) {
+                    None
+                } else if options.read_only {
+                    (!judge.command_only_inspects(&call).await).then(|| {
+                        "Blocked: this task is read-only. Inspect freely — read, search, build, test — but nothing \
+                         that changes files or state will run."
+                            .to_owned()
+                    })
+                } else if yolo {
+                    None
+                } else {
+                    review_call(&call, messages, &options, &judge, &tools, &events).await
+                }
+            });
+            let decision = decision.await;
+            if together {
+                if decision == Some(None) {
+                    reads.push(Read { known: ledger.check(&call), call });
+                    continue;
+                }
+                interrupted |= !toolbox.run_reads(&mut reads, &mut ledger, messages).await;
+            }
+            let Some(refusal) = decision else {
+                interrupted = true;
+                finish_tool(&call, not_run(), true, messages, &events);
+                continue;
             };
             // A refused call is shown as an attempt that was stopped, so the
             // person sees what the agent tried and why it did not run.
-            let _ = events.send(AgentEvent::ToolStarted { name: call.name.clone(), summary: call.summary() });
+            toolbox.started(&call);
             if call.name == "send_message"
                 && let (Some(to), Some(text)) = (argument(&call, "to"), argument(&call, "message"))
             {
                 let _ = events.send(AgentEvent::MessageSent { to, text });
             }
-            let refused = refusal.is_some();
-            let mut output = match refusal {
-                Some(refusal) => refusal,
-                None => {
-                    if let Some(dedup) = ledger.check(&call) {
-                        dedup
-                    } else if call.name == "bash" || call.name == "run_python" {
-                        let before = workspace_fingerprint(&options.workspace);
-                        let result = run_tool(&call, &options, &tools, &subagents, &aux).await;
-                        let changed = ledger.reconcile_after_shell(&options.workspace, before);
-                        if !changed {
-                            ledger.record(&call, &result);
-                        }
-                        result
-                    } else {
-                        let result = run_tool(&call, &options, &tools, &subagents, &aux).await;
-                        if is_read_only(&call) {
-                            ledger.record(&call, &result);
-                        } else {
-                            ledger.invalidate(&options.workspace);
-                        }
-                        result
+            if let Some(refusal) = refusal {
+                finish_tool(&call, refusal, true, messages, &events);
+                continue;
+            }
+            if let Some(known) = ledger.check(&call) {
+                finish_tool(&call, known, false, messages, &events);
+                continue;
+            }
+            let shell = call.name == "bash" || call.name == "run_python";
+            let before = shell.then(|| workspace_fingerprint(&options.workspace));
+            let run = toolbox.run(&call);
+            let output = if finishes_when_stopped(&call.name) {
+                Some(run.await)
+            } else {
+                unless_stopped(&options.cancel, run).await
+            };
+            let Some(output) = output else {
+                interrupted = true;
+                finish_tool(&call, cut_short(), true, messages, &events);
+                continue;
+            };
+            match before {
+                Some(before) => {
+                    if !ledger.reconcile_after_shell(&options.workspace, before) {
+                        ledger.record(&call, &output);
                     }
                 }
-            };
-
-            // Bind an oversized result instead of spending the window on it:
-            // the model gets a description and the tools to interrogate it.
-            // Handle tools are exempt: binding a slice of $h1 to $h2 would give
-            // the model a handle to a handle and no way back.
-            if output.chars().count() >= crate::handles::BIND_THRESHOLD_CHARS && !call.name.starts_with("handle_") {
-                let was_empty = options.handles.is_empty();
-                let arguments: String = call.arguments.chars().take(120).collect();
-                let source = format!("{}: {arguments}", call.name);
-                output = options.handles.bind(&source, output).summary();
-                if was_empty {
-                    // Deferred loading: expose handle_* schemas as soon as the
-                    // first payload is bound.
-                    specs = turn_tool_specs(&options);
-                }
+                None if is_read_only(&call) => ledger.record(&call, &output),
+                None => ledger.invalidate(&options.workspace),
             }
-            finish_tool(&call, output, refused, &mut messages, &events);
+            finish_tool(&call, toolbox.bind_large(&call, output), false, messages, &events);
         }
+        interrupted |= !toolbox.run_reads(&mut reads, &mut ledger, messages).await;
         if interrupted {
+            let messages = std::mem::take(messages);
             let _ = events.send(AgentEvent::Done { messages, reason: DoneReason::Interrupted });
             return;
         }
@@ -870,14 +979,139 @@ async fn run_turn_inner(
         // worker that finished. Delivering between tool calls (rather than at
         // the end of the turn) is what lets a correction change the very next
         // action instead of arriving too late to matter.
-        deliver_injections(&options, &mut messages, &events);
+        deliver_injections(&options, messages, &events);
     }
 
     // The step limit is a safety valve, not an error: emit Done so the turn ends
     // gracefully, the caller can flush a queued message, and the context survives
     // for the next turn. This keeps long-running goals alive across turns instead
     // of presenting a mid-work stop as a failure.
+    let messages = std::mem::take(messages);
     let _ = events.send(AgentEvent::Done { messages, reason: DoneReason::StepLimit });
+}
+
+/// A read waiting to run with others, and its answer if nothing changed since
+/// the same one ran.
+struct Read {
+    call: ToolCall,
+    known: Option<String>,
+}
+
+/// Reads that run at once. The rest wait their turn: twenty fetches should not
+/// open twenty connections.
+const READS_AT_ONCE: usize = 8;
+
+/// Whether a call can run alongside other reads: it only looks, and what it
+/// sees does not depend on the call before it. A plugin's hooks run around
+/// each call and may count on one at a time, and `handle_recurse` spreads over
+/// the model by itself.
+fn reads_together(call: &ToolCall, services: &AgentServices) -> bool {
+    is_read_only(call)
+        && call.name != "handle_recurse"
+        && !services.is_client_tool(&call.name)
+        && !services.hooks_tools()
+}
+
+/// What running tools takes, for as long as a turn lasts.
+struct Toolbox<'a> {
+    options: &'a TurnOptions,
+    tools: &'a ToolExecutor,
+    subagents: &'a SubagentRuntime,
+    aux: &'a Provider,
+    events: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl Toolbox<'_> {
+    async fn run(&self, call: &ToolCall) -> String {
+        run_tool(call, self.options, self.tools, self.subagents, self.aux).await
+    }
+
+    fn started(&self, call: &ToolCall) {
+        if let Some(description) = call.description() {
+            let _ = self.events.send(AgentEvent::ToolDescribed { name: call.name.clone(), description });
+        }
+        let _ = self.events.send(AgentEvent::ToolStarted { name: call.name.clone(), summary: call.summary() });
+    }
+
+    /// Run the waiting reads together and record what each returned, in the
+    /// order they were asked for. False when Stop cut them short.
+    ///
+    /// Every front end shows one tool at a time and matches a result to the
+    /// tool that is open, so the first read stands for all of them while they
+    /// run, and the others are reported once they are done.
+    async fn run_reads(
+        &self,
+        reads: &mut Vec<Read>,
+        ledger: &mut VerificationLedger,
+        messages: &mut Vec<Value>,
+    ) -> bool {
+        let reads = std::mem::take(reads);
+        let Some(first) = reads.first() else { return true };
+        if self.options.cancel.load(Ordering::Relaxed) {
+            for read in &reads {
+                finish_tool(&read.call, not_run(), true, messages, self.events);
+            }
+            return false;
+        }
+        self.started(&first.call);
+        let work = async {
+            let mut outputs = Vec::with_capacity(reads.len());
+            for some in reads.chunks(READS_AT_ONCE) {
+                let some = some.iter().map(|read| async move {
+                    match &read.known {
+                        Some(known) => known.clone(),
+                        None => self.run(&read.call).await,
+                    }
+                });
+                outputs.extend(futures_util::future::join_all(some).await);
+            }
+            outputs
+        };
+        let outputs = unless_stopped(&self.options.cancel, work).await;
+        let finished = outputs.is_some();
+        let mut outputs = outputs.unwrap_or_default().into_iter();
+        for (index, read) in reads.iter().enumerate() {
+            if index > 0 {
+                self.started(&read.call);
+            }
+            let output = match outputs.next() {
+                Some(output) => {
+                    if read.known.is_none() {
+                        ledger.record(&read.call, &output);
+                    }
+                    self.bind_large(&read.call, output)
+                }
+                None => cut_short(),
+            };
+            finish_tool(&read.call, output, !finished, messages, self.events);
+        }
+        finished
+    }
+
+    /// Bind an oversized result instead of spending the window on it: the
+    /// model gets a description and the tools to interrogate it. Handle tools
+    /// are exempt: binding a slice of $h1 to $h2 would give the model a handle
+    /// to a handle and no way back.
+    fn bind_large(&self, call: &ToolCall, output: String) -> String {
+        if output.chars().count() < crate::handles::BIND_THRESHOLD_CHARS || call.name.starts_with("handle_") {
+            return output;
+        }
+        let arguments: String = call.arguments.chars().take(120).collect();
+        self.options.handles.bind(&format!("{}: {arguments}", call.name), output).summary()
+    }
+}
+
+/// What the model reads in place of the result of a call Stop came before.
+fn not_run() -> String {
+    format!("{STOPPED} before this tool ran.")
+}
+
+/// What the model reads in place of the result of a call Stop cut short.
+fn cut_short() -> String {
+    format!(
+        "{STOPPED} while this was running: it was ended at once and its output is lost. What it had already changed \
+         stays changed."
+    )
 }
 
 /// Record a tool's result: tell the UI, and put it in the conversation.
@@ -949,6 +1183,11 @@ async fn run_tool(
         // Apart from the other handle tools because it makes model calls: the
         // aux model reads the chunks, the main model decides what to ask.
         reply(crate::handles::recurse(aux, &options.handles, arguments, &options.cancel).await)
+    } else if name == "goal_update"
+        && options.goal_audit
+        && let Some(claim) = options.goal.claimed_met(arguments)
+    {
+        audit_goal(claim, arguments, options, subagents).await
     } else if let Some(output) = options
         .goal
         .execute(name, arguments)
@@ -974,6 +1213,35 @@ async fn run_tool(
         _ => {}
     }
     output
+}
+
+/// Have a goal the model says is met checked before it counts as met. What
+/// the auditor finds missing goes back to the model, and the goal stays
+/// active. An auditor that cannot answer holds nobody up: the goal is
+/// complete, and says it was not checked.
+async fn audit_goal(
+    claim: crate::goal::Claim,
+    arguments: &str,
+    options: &TurnOptions,
+    subagents: &SubagentRuntime,
+) -> String {
+    use crate::subagent::Audit;
+    let audit = subagents.audit_goal(options.audit.as_ref(), &claim.objective, &claim.note).await;
+    if !options.goal.still(&claim) {
+        return "The goal was changed while it was being checked, so nothing was marked. Read it again and carry on."
+            .to_owned();
+    }
+    match audit {
+        Ok(Audit::NotMet(findings)) => crate::tools::reply(options.goal.not_met(&findings)),
+        Ok(Audit::Met(evidence)) => {
+            let done = options.goal.execute("goal_update", arguments).unwrap_or_default();
+            format!("{done} An independent check agrees:\n{evidence}")
+        }
+        Err(error) => {
+            let done = options.goal.execute("goal_update", arguments).unwrap_or_default();
+            format!("{done} It could not be checked independently ({error:#}): tell the user so.")
+        }
+    }
 }
 
 /// The safety layer as one turn consults it: settled by rule where a rule is
@@ -1843,10 +2111,15 @@ impl VerificationLedger {
             return;
         }
         let head = output.trim_start();
-        if head.starts_with("Tool error:") || head.starts_with("Blocked") || head.starts_with("User rejected") {
+        if head.starts_with("Error:") || head.starts_with("Blocked") || head.starts_with("User rejected") {
             return;
         }
         self.verified.insert(Self::key(call));
+    }
+
+    /// Nothing counts as seen any more, though no file changed.
+    pub(crate) fn forget(&mut self) {
+        self.verified.clear();
     }
 
     pub(crate) fn invalidate(&mut self, workspace: &Path) {
@@ -1896,6 +2169,91 @@ fn system_prompt(workspace: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_turn_that_panics_is_said_to_have_failed() {
+        assert_eq!(panic_of(async {}).await, None);
+        let at = 11;
+        assert_eq!(panic_of(async move { panic!("byte {at} is inside '∀'") }).await.unwrap(), "byte 11 is inside '∀'");
+        assert!(!panic_is_caught(), "outside a turn a panic is the end of the process");
+        assert!(CAUGHT.scope((), async { panic_is_caught() }).await);
+    }
+
+    #[tokio::test]
+    async fn stop_drops_what_is_running() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert_eq!(unless_stopped(&cancel, async { 7 }).await, Some(7));
+        let raise = cancel.clone();
+        tokio::spawn(async move { raise.store(true, Ordering::Relaxed) });
+        assert_eq!(unless_stopped(&cancel, std::future::pending::<u8>()).await, None);
+        // An answer that is there already is not thrown away.
+        assert_eq!(unless_stopped(&cancel, async { 7 }).await, Some(7));
+    }
+
+    #[test]
+    fn only_reads_that_do_not_depend_on_each_other_run_together() {
+        let services = AgentServices::empty(std::path::PathBuf::from("."));
+        for name in ["read_file", "glob", "grep", "fetch", "web_search", "git_status", "git_diff"] {
+            assert!(reads_together(&call(name), &services), "{name}");
+        }
+        for name in ["edit_file", "bash", "git_commit", "send_message", "spawn_subagents", "ask_user", "handle_recurse"]
+        {
+            assert!(!reads_together(&call(name), &services), "{name}");
+        }
+    }
+
+    /// Reads run together, but the model matches results to its calls and the
+    /// front ends show one tool at a time, so both get them one by one.
+    #[tokio::test]
+    async fn reads_that_ran_together_are_reported_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(root.join("b.txt"), "beta\n").unwrap();
+        let options = TurnOptions::bare(root.clone(), Arc::new(AgentServices::empty(root.clone())));
+        let config = crate::config::Config::for_endpoint(
+            root.clone(),
+            "http://127.0.0.1:9".into(),
+            "test".into(),
+            crate::config::AbacusPaths::under(root.join("home")),
+        );
+        let aux = Provider::new(&config).unwrap();
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let (tools, subagents) = (ToolExecutor::new(root.clone()), SubagentRuntime::for_turn(aux.clone(), &options));
+        let toolbox = Toolbox { options: &options, tools: &tools, subagents: &subagents, aux: &aux, events: &events };
+        let read = |id: &str, name: &str, arguments: &str| Read {
+            call: ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() },
+            known: None,
+        };
+        let mut ledger = VerificationLedger::new(&root);
+        let mut messages = Vec::new();
+        let mut reads = vec![
+            read("c1", "read_file", r#"{"path":"b.txt"}"#),
+            read("c2", "read_file", r#"{"path":"missing.txt"}"#),
+            read("c3", "read_file", r#"{"path":"a.txt"}"#),
+        ];
+        assert!(toolbox.run_reads(&mut reads, &mut ledger, &mut messages).await);
+        let results: Vec<_> = messages.iter().map(|m| (m["tool_call_id"].as_str(), m["content"].as_str())).collect();
+        assert!(results[0].0 == Some("c1") && results[0].1.unwrap().contains("beta"), "{results:?}");
+        assert!(results[1].0 == Some("c2") && results[1].1.unwrap().starts_with("Error:"), "{results:?}");
+        assert!(results[2].0 == Some("c3") && results[2].1.unwrap().contains("alpha"), "{results:?}");
+        for _ in 0..3 {
+            assert!(matches!(seen.try_recv(), Ok(AgentEvent::ToolStarted { .. })));
+            assert!(matches!(seen.try_recv(), Ok(AgentEvent::ToolFinished { refused: false, .. })));
+        }
+        assert!(ledger.check(&read("", "read_file", r#"{"path":"a.txt"}"#).call).is_some());
+        assert!(ledger.check(&read("", "read_file", r#"{"path":"missing.txt"}"#).call).is_none(), "a read that failed");
+        ledger.forget();
+        assert!(ledger.check(&read("", "read_file", r#"{"path":"a.txt"}"#).call).is_none(), "compaction cleared it");
+
+        // Stopped before they ran, each still gets an answer.
+        options.cancel.store(true, Ordering::Relaxed);
+        messages.clear();
+        let mut reads = vec![read("c4", "glob", r#"{"pattern":"*"}"#), read("c5", "read_file", r#"{"path":"a.txt"}"#)];
+        assert!(!toolbox.run_reads(&mut reads, &mut ledger, &mut messages).await);
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|message| message["content"].as_str().unwrap().starts_with(STOPPED)));
+    }
 
     #[test]
     fn waiting_is_a_timer_and_an_ended_turn_not_a_sleep() {

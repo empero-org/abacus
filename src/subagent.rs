@@ -362,6 +362,70 @@ impl SubagentRuntime {
         ))
     }
 
+    /// Check a goal the agent says is met, as someone who did not do the work:
+    /// read-only, in the workspace as it stands, on the auditor's model or
+    /// the one workers use. It shows among the workers while it runs.
+    pub async fn audit_goal(
+        &self,
+        model: Option<&crate::config::Target>,
+        objective: &str,
+        claim: &str,
+    ) -> Result<Audit> {
+        let (provider, tokens) = self.provider.for_role(model).with_detached_counter();
+        let mut seat = Seat::new(&self.workers, "goal audit");
+        let board_id = self.workers.board.begin("goal audit", "audit", tokens.clone());
+        seat.board_id = Some(board_id);
+        self.workers.board.describe(board_id, provider.model(), objective);
+        let claim = if claim.trim().is_empty() { "(it gave no account)" } else { claim };
+        let mut messages = initial_messages(&self.workspace);
+        messages.push(json!({"role": "system", "content": AUDIT_PROMPT}));
+        messages.push(json!({"role": "user", "content": format!(
+            "<goal>\n{objective}\n</goal>\n\nWhat the agent that did the work says about it:\n<account>\n{claim}\n</account>"
+        )}));
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let mut turn = run_turn(
+            provider,
+            messages,
+            TurnOptions {
+                max_steps: self.max_steps.min(AUDIT_STEPS),
+                tool_output_limit: self.tool_output_limit,
+                read_only: true,
+                yolo: self.yolo.clone(),
+                review: self.review.clone(),
+                web_search: self.web_search.clone(),
+                shell: self.shell,
+                can_ask: false,
+                cancel: self.workers.board.cancel_flag(board_id),
+                ..TurnOptions::bare(self.workspace.clone(), self.services.clone())
+            },
+            events,
+        );
+        let mut final_messages = None;
+        let mut failure = None;
+        let mut hear = |event: AgentEvent| {
+            self.note_activity(board_id, &event);
+            capture_event(event, &mut final_messages, &mut failure);
+        };
+        loop {
+            tokio::select! {
+                () = &mut turn => break,
+                event = receiver.recv() => if let Some(event) = event { hear(event) },
+            }
+        }
+        while let Ok(event) = receiver.try_recv() {
+            hear(event);
+        }
+        self.provider.add_tokens(&tokens);
+        let audit = match failure {
+            Some(error) => Err(anyhow::anyhow!(error)),
+            None if self.workers.board.was_stopped(board_id) => Err(anyhow::anyhow!("the check was stopped")),
+            None => read_audit(&final_assistant_text(&final_messages.unwrap_or_default())),
+        };
+        self.workers.board.finish(board_id, audit.is_ok());
+        seat.leave();
+        audit
+    }
+
     /// Run a batch of workers to completion and format its report. Shared by
     /// the blocking and background paths so both report alike.
     async fn run_batch(
@@ -380,14 +444,14 @@ impl SubagentRuntime {
             .into_iter()
             .map(|task| {
                 let injections = self.workers.registry.open(&task.name);
-                (task, injections)
+                (Seat::new(&self.workers, &task.name), task, injections)
             })
             .collect();
         let runtime = self.clone();
-        let mut results = stream::iter(queued.into_iter().map(|(task, injections)| {
+        let mut results = stream::iter(queued.into_iter().map(|(seat, task, injections)| {
             let runtime = runtime.clone();
             let context = context.clone();
-            async move { runtime.run_one(context, task, injections).await }
+            async move { runtime.run_one(context, seat, task, injections).await }
         }))
         .buffer_unordered(concurrency)
         .collect::<Vec<_>>()
@@ -461,6 +525,7 @@ impl SubagentRuntime {
     async fn run_one(
         &self,
         context: Arc<WorktreeContext>,
+        mut seat: Seat,
         task: SubagentTask,
         injections: crate::agent::InjectionQueue,
     ) -> SubagentResult {
@@ -470,6 +535,7 @@ impl SubagentRuntime {
             worker_provider = worker_provider.with_model(model);
         }
         let board_id = self.workers.board.begin(&name, task.role.label(), worker_tokens.clone());
+        seat.board_id = Some(board_id);
         self.workers.board.describe(board_id, worker_provider.model(), &task.prompt);
         let outcome = self.run_one_inner(&context, &task, board_id, worker_provider, injections).await;
         // Fold the worker's usage into the session total — the per-worker
@@ -486,6 +552,7 @@ impl SubagentRuntime {
                     None => Ok(None),
                 };
                 self.workers.board.finish(board_id, coerced.is_ok());
+                seat.leave();
                 // Keep the conversation so the agent that started it can follow
                 // up with this worker and have it continue where it left off.
                 self.workers.registry.close(&name, transcript);
@@ -501,6 +568,7 @@ impl SubagentRuntime {
             }
             Err(error) => {
                 self.workers.board.finish(board_id, false);
+                seat.leave();
                 self.workers.registry.close(&name, Vec::new());
                 SubagentResult { name, error: Some(format!("{error:#}")), ..Default::default() }
             }
@@ -606,12 +674,12 @@ impl SubagentRuntime {
         );
         let mut final_messages = None;
         let mut failure = None;
-        // A stop from the board ends the worker now, mid-tool if need be:
-        // its turn would otherwise only notice after the running tool call,
-        // and a long command can take minutes. Dropping the turn kills the
-        // command (kill_on_drop) and the worktree is removed below.
+        // A stop from the board ends the worker's turn by itself. This is for
+        // one that does not notice: dropping it kills what it runs, and the
+        // worktree is removed below.
         let stop = self.workers.board.cancel_flag(board_id);
         let mut check = tokio::time::interval(Duration::from_millis(250));
+        let mut overdue = 0;
         loop {
             tokio::select! {
                 () = &mut turn => break,
@@ -623,6 +691,9 @@ impl SubagentRuntime {
                 }
                 _ = check.tick() => {
                     if stop.load(Ordering::Relaxed) {
+                        overdue += 1;
+                    }
+                    if overdue > 8 {
                         return Ok((String::new(), String::new(), Vec::new()));
                     }
                 }
@@ -644,6 +715,43 @@ impl SubagentRuntime {
     fn note_activity(&self, board_id: u64, event: &AgentEvent) {
         self.workers.board.record(board_id, event);
     }
+}
+
+/// What an independent check made of a goal, in its own words.
+#[derive(Debug, PartialEq)]
+pub enum Audit {
+    Met(String),
+    NotMet(String),
+}
+
+/// Model calls one check may make.
+const AUDIT_STEPS: usize = 40;
+
+const AUDIT_PROMPT: &str = "You check whether a goal was met. Another agent did the work and says it is finished; you \
+     did not, and you decide on what you find, not on its account. Look at the workspace itself: read the files the \
+     goal is about, see git_status and git_diff for what changed, and run the checks the goal calls for (build, \
+     tests, linters) as long as they change nothing. Judge only what the goal asks for. Style, or what else could be \
+     better, does not count against it.\n\
+     Finish with your verdict on a line of its own, PASS or FAIL, and under it the evidence, a line each with the \
+     file or command it comes from. After FAIL, say exactly what is missing. If you cannot establish that some part \
+     was done, that part is missing.";
+
+/// Read a check's verdict: the last line that is one, and what follows it.
+fn read_audit(report: &str) -> Result<Audit> {
+    let mut rest = report;
+    let mut found = None;
+    while let Some(line) = rest.lines().next() {
+        let word = line.trim_matches(|c: char| !c.is_alphanumeric());
+        let word = word.split(|c: char| !c.is_alphanumeric()).find(|word| !word.is_empty()).unwrap_or_default();
+        let bare = line.split_whitespace().count() <= 2 || line.contains(':');
+        if bare && (word == "PASS" || word == "FAIL") {
+            found = Some((word == "PASS", rest));
+        }
+        rest = rest[line.len()..].trim_start_matches(['\r', '\n']);
+    }
+    let Some((met, report)) = found else { bail!("the check gave no verdict") };
+    let report = crate::text::clip(report.trim(), 6_000, "…");
+    Ok(if met { Audit::Met(report) } else { Audit::NotMet(report) })
 }
 
 /// Attempts at producing a schema-conforming value before giving up.
@@ -709,6 +817,39 @@ fn capture_event(event: AgentEvent, final_messages: &mut Option<Vec<Value>>, fai
             *final_messages = Some(messages);
         }
         _ => {}
+    }
+}
+
+/// A worker's place on the board and in the registry. A turn that is stopped
+/// drops the workers it was waiting for, and dropped before it finished, a
+/// worker would be shown as running, and be written to, forever.
+struct Seat {
+    workers: crate::workers::Workers,
+    name: String,
+    board_id: Option<u64>,
+    taken: bool,
+}
+
+impl Seat {
+    fn new(workers: &crate::workers::Workers, name: &str) -> Self {
+        Self { workers: workers.clone(), name: name.to_owned(), board_id: None, taken: true }
+    }
+
+    fn leave(&mut self) {
+        self.taken = false;
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if !self.taken {
+            return;
+        }
+        if let Some(id) = self.board_id {
+            self.workers.board.stop(id);
+            self.workers.board.finish(id, false);
+        }
+        self.workers.registry.close(&self.name, Vec::new());
     }
 }
 
@@ -1027,6 +1168,33 @@ mod tests {
             structured,
             error: error.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn a_check_is_read_by_its_last_verdict() {
+        let met = |text: &str| matches!(read_audit(text).unwrap(), Audit::Met(_));
+        assert!(met("I ran the tests.\n\nPASS\ncargo test: 12 passed"));
+        assert!(met("**PASS**\nall there"));
+        assert!(met("FAIL would mean a missing file.\n\n## PASS: everything is there"));
+        assert_eq!(
+            read_audit("Checked.\nFAIL\n- no test for the empty case").unwrap(),
+            Audit::NotMet("FAIL\n- no test for the empty case".to_owned())
+        );
+        assert!(!met("PASS\n\nOn a second look:\nFAIL: src/a.rs is missing"));
+        assert!(read_audit("It looks good to me.").is_err());
+        assert!(read_audit("").is_err());
+    }
+
+    #[test]
+    fn a_worker_dropped_with_its_turn_does_not_stay_running() {
+        let workers = crate::workers::Workers::default();
+        workers.registry.open("scout");
+        let mut seat = Seat::new(&workers, "scout");
+        let id = workers.board.begin("scout", "explore", Default::default());
+        seat.board_id = Some(id);
+        drop(seat);
+        assert_eq!(workers.board.all()[0].state, crate::workers::WorkerState::Stopped);
+        assert_eq!(workers.registry.roster(), [("scout".to_owned(), false)]);
     }
 
     #[test]

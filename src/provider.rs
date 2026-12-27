@@ -510,18 +510,18 @@ impl Provider {
         messages: &[Value],
         cancel: &AtomicBool,
     ) -> Result<Option<reqwest::Response>> {
-        for _ in 0..4 {
+        let mut lessons = 0;
+        loop {
             let sent = tokio::select! {
                 biased;
                 sent = self.post_stream(body) => sent,
                 () = wait_for_cancel(cancel) => return Ok(None),
             };
             match sent {
-                Err(error) if self.learn(&error, body, messages) => continue,
+                Err(error) if lessons < 4 && self.learn(&error, body, messages) => lessons += 1,
                 sent => return sent.map(Some),
             }
         }
-        self.post_stream(body).await.map(Some)
     }
 
     /// Take a rejection as a signal about what this endpoint accepts, remember
@@ -1128,7 +1128,7 @@ impl Assembly {
 /// Resolves once `cancel` is raised. Polled rather than notified because the
 /// flag is a plain `AtomicBool` shared with synchronous UI code; 50ms is well
 /// under the threshold where a stop feels unresponsive.
-async fn wait_for_cancel(cancel: &AtomicBool) {
+pub(crate) async fn wait_for_cancel(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Relaxed) {
         sleep(Duration::from_millis(50)).await;
     }

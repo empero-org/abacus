@@ -209,8 +209,13 @@ struct App {
     yolo: Arc<AtomicBool>,
     /// Raised to ask the running turn to wind down. Replaced per turn.
     cancel: Arc<AtomicBool>,
+    /// The running turn's task, and when it was asked to wind down.
+    turn: Option<tokio::task::JoinHandle<()>>,
+    stopping_since: Option<tokio::time::Instant>,
     /// What the running turn's file tools changed. Replaced per turn.
     journal: crate::checkpoint::Journal,
+    /// What the person asked of the running turn, which names its checkpoint.
+    turn_prompt: String,
     turn_id: Option<String>,
     /// Tool name -> the item its call opened.
     open_items: HashMap<String, OpenItem>,
@@ -307,7 +312,10 @@ pub async fn run(
         goal_turn: None,
         yolo,
         cancel: Arc::new(AtomicBool::new(false)),
+        turn: None,
+        stopping_since: None,
         journal: Default::default(),
+        turn_prompt: String::new(),
         turn_id: None,
         open_items: HashMap::new(),
         descriptions: HashMap::new(),
@@ -377,6 +385,7 @@ pub async fn run(
 
     let mut went_idle = false;
     loop {
+        let (stop_overdue, idle_exit) = (app.stop_overdue(), app.idle_exit_due());
         tokio::select! {
             line = line_rx.recv() => {
                 let Some(line) = line else { break };
@@ -423,6 +432,17 @@ pub async fn run(
                 app.handle_event(event);
                 app.start_pending_turn(&events);
             }
+            // A turn says how it ended before its task does; one that did not
+            // was aborted, and is over all the same.
+            () = ended(&mut app.turn) => {
+                app.turn = None;
+                while let Ok(event) = event_rx.try_recv() {
+                    app.handle_event(event);
+                }
+                app.close_lost_turn();
+                app.start_pending_turn(&events);
+            }
+            () = until(stop_overdue) => app.abort_turn(),
             call = client_call_rx.recv() => {
                 let Some(call) = call else { continue };
                 app.forward_client_call(call);
@@ -435,7 +455,7 @@ pub async fn run(
             }
             // Nothing has happened for a while: stop, and give the machine its
             // memory back. The front end starts it again when it is needed.
-            () = until(app.idle_exit_due()) => {
+            () = until(idle_exit) => {
                 if app.quiet() {
                     notify("server/idle", json!({"threadId": app.thread_id()}));
                     went_idle = true;
@@ -463,6 +483,22 @@ pub async fn run(
         std::process::exit(0);
     }
     Ok(())
+}
+
+/// How long after Stop a second one cuts the turn off rather than repeating
+/// the first, and how long a turn has to end before it is cut off unasked. It
+/// covers a `git commit` whose hooks are running, which is not killed midway.
+const SECOND_STOP: std::time::Duration = std::time::Duration::from_secs(1);
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// Waits for the turn's task, or forever while there is none.
+async fn ended(turn: &mut Option<tokio::task::JoinHandle<()>>) {
+    match turn {
+        Some(turn) => {
+            let _ = turn.await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 fn parse(line: &str) -> Result<Incoming> {
@@ -570,6 +606,11 @@ impl App {
                     // person's messages (`back`); either answers with the
                     // message as a `draft` for the composer.
                     "rewind": true,
+                    // checkpoints/list and checkpoints/rollback, and `file`
+                    // on thread/diff/read.
+                    "checkpoints": true,
+                    // The `goal_audit` config key, and the `audit` role.
+                    "goalAudit": true,
                     // Sessions message each other: `live` on thread/list, and
                     // a `from` on the userMessage items they send.
                     "sessionMessages": true,
@@ -606,6 +647,7 @@ impl App {
                     "windowsShell": cfg!(windows),
                 },
                 "idleCompaction": self.config.idle_compaction,
+                "goalAudit": self.config.goal_audit,
                 "maxSteps": self.config.max_steps,
                 "toolOutputLimit": self.config.tool_output_limit,
                 "maxTimers": self.config.max_timers,
@@ -906,7 +948,7 @@ impl App {
                 Ok(json!({}))
             }
             "turn/interrupt" => {
-                self.cancel.store(true, Ordering::Relaxed);
+                self.stop_turn();
                 Ok(json!({"interrupting": self.turn_id.is_some()}))
             }
 
@@ -1124,7 +1166,10 @@ impl App {
             // ---- workspace --------------------------------------------------
             // One turn's own edits, or the whole working tree's.
             "thread/diff/read" => match params["checkpoint"].as_str() {
-                Some(checkpoint) => Ok(json!({"diff": crate::checkpoint::diff(&self.checkpoints(), checkpoint)?})),
+                Some(checkpoint) => {
+                    let file = params["file"].as_str();
+                    Ok(json!({"diff": crate::checkpoint::diff(&self.checkpoints(), checkpoint, file)?}))
+                }
                 None => Ok(json!({
                     "diff": self.git(&["diff"]).await?,
                     "status": self.git(&["status", "--porcelain=v1", "-b"]).await?,
@@ -1145,6 +1190,16 @@ impl App {
                 let checkpoint =
                     params["checkpoint"].as_str().ok_or_else(|| anyhow!("checkpoint required"))?.to_owned();
                 self.undo_edits(&checkpoint)
+            }
+            // Every turn that edited files, newest first.
+            "checkpoints/list" => Ok(json!({"checkpoints": crate::checkpoint::list(&self.checkpoints())})),
+            // Back to before `checkpoint`: every file changed from that turn
+            // on, or `file` alone. Answers `changed` and touches nothing when
+            // that would write over changes nobody told the journal about,
+            // unless `force`.
+            "checkpoints/rollback" => {
+                let checkpoint = params["checkpoint"].as_str().ok_or_else(|| anyhow!("checkpoint required"))?;
+                self.roll_back(checkpoint, params["file"].as_str(), params["force"].as_bool() == Some(true))
             }
             // The person takes back a wake-up the model set: `id`, or `all`.
             "thread/timers/cancel" => {
@@ -1205,6 +1260,12 @@ impl App {
                 if !enabled {
                     self.stop_idle_compaction();
                 }
+            }
+            "goal_audit" => {
+                let enabled = value.as_bool().ok_or_else(|| anyhow!("goal_audit must be true or false"))?;
+                self.settings.agent.goal_audit = enabled;
+                self.settings.save(&self.config.paths)?;
+                self.config.goal_audit = enabled;
             }
             // Saved for every session; the next turn runs with them.
             "max_steps" => {
@@ -1347,7 +1408,7 @@ impl App {
             "goal" => {
                 let reply = crate::commands::goal(&self.thread.state.goal, argument);
                 if reply.paused {
-                    self.cancel.store(true, Ordering::Relaxed);
+                    self.stop_turn();
                 }
                 let said = reply.said.map_err(|error| anyhow!("goal error: {error:#}"))?;
                 if self.thread.persisted {
@@ -1394,6 +1455,7 @@ impl App {
             "compaction": self.config.compaction_marks(),
             "needsSetup": !self.config.is_configured(),
             "idleCompaction": self.config.idle_compaction,
+            "goalAudit": self.config.goal_audit,
             "maxSteps": self.config.max_steps,
             "toolOutputLimit": self.config.tool_output_limit,
             "maxTimers": self.config.max_timers,
@@ -1988,7 +2050,9 @@ impl App {
         let turn = self.next("turn");
         self.turn_id = Some(turn.clone());
         self.cancel = Arc::new(AtomicBool::new(false));
+        self.stopping_since = None;
         self.journal = crate::checkpoint::Journal::recording(self.config.workspace.clone());
+        self.turn_prompt = item["text"].as_str().unwrap_or_default().to_owned();
 
         notify("turn/started", json!({"threadId": self.thread_id(), "turnId": turn}));
         // The user's own message is an item too, so a client that replays
@@ -1997,7 +2061,49 @@ impl App {
         self.item("completed", item);
 
         let options = self.turn_options();
-        tokio::spawn(run_turn(self.provider.clone(), self.thread.messages.clone(), options, events.clone()));
+        let turn = run_turn(self.provider.clone(), self.thread.messages.clone(), options, events.clone());
+        self.turn = Some(tokio::spawn(turn));
+    }
+
+    /// Ask the running turn to end. It does so at once, whatever it is doing;
+    /// asked again while it still has not, it is cut off.
+    fn stop_turn(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if self.turn_id.is_none() {
+            return;
+        }
+        match self.stopping_since {
+            None => self.stopping_since = Some(tokio::time::Instant::now()),
+            Some(since) if since.elapsed() >= SECOND_STOP => self.abort_turn(),
+            Some(_) => {}
+        }
+    }
+
+    /// When a turn that was asked to end is cut off, if it has not by then.
+    fn stop_overdue(&self) -> Option<tokio::time::Instant> {
+        self.stopping_since.filter(|_| self.turn.is_some()).map(|since| since + STOP_GRACE)
+    }
+
+    /// End the turn's task where it is. [`Self::close_lost_turn`] tells the
+    /// front end once it is gone.
+    fn abort_turn(&mut self) {
+        self.stopping_since = None;
+        if let Some(turn) = &self.turn {
+            turn.abort();
+        }
+    }
+
+    /// The turn's task is over. If it never said how it ended, the thread goes
+    /// back to its last completed step.
+    fn close_lost_turn(&mut self) {
+        if self.turn_id.is_none() {
+            return;
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return self.finish_turn("interrupted");
+        }
+        notify("warning", json!({"message": "The turn ended unexpectedly. Send a message to carry on."}));
+        self.finish_turn("failed");
     }
 
     /// The options the next turn runs with. Idle compaction uses them too, so
@@ -2183,8 +2289,8 @@ impl App {
             }
             AgentEvent::ToolFinished { name, output, refused } => {
                 if let Some(open) = self.open_items.remove(&name) {
-                    // A call that was stopped or declined must not read as run.
-                    let mut item = open.tool(&name, if refused { "declined" } else { "completed" });
+                    let status = tool_status(&output, refused);
+                    let mut item = open.tool(&name, status);
                     item["output"] = json!(output);
                     self.item("completed", item);
                 }
@@ -2338,6 +2444,11 @@ impl App {
             self.item("completed", open.tool(&name, "aborted"));
         }
         self.report_edits();
+        // What the turn still waited to hear, nobody is waiting for now.
+        self.pending_approvals.clear();
+        self.pending_questions.clear();
+        self.pending_client_calls.clear();
+        self.stopping_since = None;
         let turn = self.turn_id.take().unwrap_or_default();
         self.mailbox.set_working(false);
         // The provider has the conversation cached now; a failed turn may
@@ -2485,7 +2596,7 @@ impl App {
     /// Show what the turn changed through the file tools, under it, and keep
     /// that with the conversation so a reopened thread shows it too.
     fn report_edits(&mut self) {
-        match std::mem::take(&mut self.journal).finish(&self.checkpoints()) {
+        match std::mem::take(&mut self.journal).finish(&self.checkpoints(), &self.turn_prompt) {
             Ok(Some(edits)) => {
                 let id = self.next("item");
                 self.item("completed", edits.item(&id));
@@ -2500,19 +2611,33 @@ impl App {
     fn undo_edits(&mut self, checkpoint: &str) -> Result<Value> {
         self.require_idle()?;
         let files = crate::checkpoint::undo(&self.checkpoints(), checkpoint, &self.config.workspace)?;
-        for message in &mut self.thread.messages {
-            if let Some(mut edits) = crate::checkpoint::TurnEdits::marked_by(message)
-                && edits.checkpoint == checkpoint
-            {
-                edits.undone = true;
-                *message = edits.marker();
+        self.edits_undone(&[checkpoint.to_owned()], &files);
+        Ok(json!({"undone": true, "files": files}))
+    }
+
+    /// Go back to before the turn under `checkpoint`, and tell the model.
+    fn roll_back(&mut self, checkpoint: &str, file: Option<&str>, force: bool) -> Result<Value> {
+        use crate::checkpoint::Rollback;
+        self.require_idle()?;
+        match crate::checkpoint::rollback(&self.checkpoints(), checkpoint, &self.config.workspace, file, force)? {
+            Rollback::Changed(changed) => Ok(json!({"changed": changed})),
+            Rollback::Done { files, undone, saved } => {
+                self.edits_undone(&undone, &files);
+                Ok(json!({"files": files, "undone": undone, "saved": saved}))
             }
         }
-        self.thread.messages.push(json!({"role": "user", "content": crate::checkpoint::undo_note(&files)}));
+    }
+
+    /// `files` are back to how they were, and nothing is left of `checkpoints`:
+    /// the transcript, the model and the front end hear of it.
+    fn edits_undone(&mut self, checkpoints: &[String], files: &[String]) {
+        crate::checkpoint::mark_undone(&mut self.thread.messages, checkpoints);
+        self.thread.messages.push(json!({"role": "user", "content": crate::checkpoint::undo_note(files)}));
         self.persist();
         self.report_diff("");
-        notify("turn/undone", json!({"threadId": self.thread_id(), "checkpoint": checkpoint, "files": files}));
-        Ok(json!({"undone": true, "files": files}))
+        for checkpoint in checkpoints {
+            notify("turn/undone", json!({"threadId": self.thread_id(), "checkpoint": checkpoint, "files": files}));
+        }
     }
 
     /// Publish what the working tree looks like now, per file. A client shows
@@ -2581,7 +2706,7 @@ impl App {
             let decision = match result["decision"].as_str().unwrap_or("decline") {
                 "accept" | "acceptForSession" => ApprovalDecision::Once,
                 "cancel" => {
-                    self.cancel.store(true, Ordering::Relaxed);
+                    self.stop_turn();
                     ApprovalDecision::Reject
                 }
                 _ => ApprovalDecision::Reject,
@@ -3091,6 +3216,16 @@ fn token_usage(usage: &crate::provider::TokenUsage) -> Value {
     })
 }
 
+/// How a call ended, from what the model was told: one that was stopped or
+/// declined must not read as run, now or when the thread is opened again.
+fn tool_status(output: &str, refused: bool) -> &'static str {
+    match refused {
+        _ if output.starts_with(crate::agent::STOPPED) => "aborted",
+        true => "declined",
+        false => "completed",
+    }
+}
+
 /// Project a saved message history into the item shape the live stream uses, so
 /// a resumed thread and a running one render through exactly one code path.
 fn history_items(messages: &[Value]) -> Vec<Value> {
@@ -3192,7 +3327,7 @@ fn history_items(messages: &[Value]) -> Vec<Value> {
             }
             "tool" => {
                 let name = message["name"].as_str().unwrap_or("tool");
-                let status = if crate::agent::tool_result_refused(content) { "declined" } else { "completed" };
+                let status = tool_status(content, crate::agent::tool_result_refused(content));
                 let mut item = json!({
                     "id": id,
                     "type": item_type(name),
@@ -3437,6 +3572,19 @@ mod tests {
 
     /// A resumed thread shows another session's message as it arrived, not as
     /// the prompt the model was given.
+    /// Opened again, a call the person stopped must still read as stopped.
+    #[test]
+    fn history_tells_a_stopped_call_from_one_that_ran() {
+        let call = |content: &str| json!({"role": "tool", "name": "bash", "tool_call_id": "c", "content": content});
+        let items = history_items(&[
+            call(&format!("{} while this was running", crate::agent::STOPPED)),
+            call("Blocked by policy"),
+            call("Exit code: 0"),
+        ]);
+        let statuses: Vec<_> = items.iter().map(|item| item["status"].as_str().unwrap()).collect();
+        assert_eq!(statuses, ["aborted", "declined", "completed"]);
+    }
+
     #[test]
     fn history_shows_who_sent_a_message_from_another_session() {
         let message = crate::inbox::Message {

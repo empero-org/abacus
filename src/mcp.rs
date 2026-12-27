@@ -92,7 +92,7 @@ enum McpClient {
 }
 
 struct StdioClient {
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     child: Mutex<Child>,
     pending: PendingRequests,
     next_id: AtomicU64,
@@ -331,7 +331,7 @@ impl StdioClient {
             }
         });
         Ok(Self {
-            stdin: Mutex::new(stdin),
+            stdin: Arc::new(Mutex::new(stdin)),
             child: Mutex::new(child),
             pending,
             next_id: AtomicU64::new(1),
@@ -361,11 +361,17 @@ impl StdioClient {
     }
 
     async fn write(&self, message: &Value) -> Result<()> {
-        let mut stdin = self.stdin.lock().await;
         let mut encoded = serde_json::to_vec(message)?;
         encoded.push(b'\n');
-        stdin.write_all(&encoded).await?;
-        stdin.flush().await?;
+        let stdin = self.stdin.clone();
+        // On its own, so a call dropped by Stop cannot leave half a line that
+        // garbles every request after it.
+        tokio::spawn(async move {
+            let mut stdin = stdin.lock().await;
+            stdin.write_all(&encoded).await?;
+            stdin.flush().await
+        })
+        .await??;
         Ok(())
     }
 }

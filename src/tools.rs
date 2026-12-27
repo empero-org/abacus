@@ -285,9 +285,9 @@ impl ToolExecutor {
 
     pub async fn execute(&self, call: &ToolCall) -> String {
         let result = match call.name.as_str() {
-            "read_file" => self.read_file(&call.arguments),
-            "grep" => self.grep(&call.arguments),
-            "glob" => self.glob(&call.arguments),
+            "read_file" => self.apart(call, Self::read_file).await,
+            "grep" => self.apart(call, Self::grep).await,
+            "glob" => self.apart(call, Self::glob).await,
             "web_search" => self.web_search(&call.arguments).await,
             "fetch" => self.fetch(&call.arguments).await,
             "edit_file" => self.edit_file(&call.arguments),
@@ -305,6 +305,14 @@ impl ToolExecutor {
         };
 
         reply(result.map(|output| truncate(output, self.output_limit)))
+    }
+
+    /// Run a read on a thread of its own, so several can go at once and
+    /// stopping the turn does not wait for a search through a huge tree.
+    async fn apart(&self, call: &ToolCall, read: fn(&Self, &str) -> Result<String>) -> Result<String> {
+        let (tools, arguments) = (self.clone(), call.arguments.clone());
+        let read = tokio::task::spawn_blocking(move || crate::agent::caught(|| read(&tools, &arguments)));
+        read.await.unwrap_or_else(|error| Err(anyhow!("{} stopped working: {error}", call.name)))
     }
 
     pub fn approval_details(&self, call: &ToolCall) -> String {
@@ -824,14 +832,13 @@ impl ToolExecutor {
         }
         let script = std::env::temp_dir().join(format!("abacus-python-{}.py", uuid::Uuid::new_v4()));
         fs::write(&script, &args.code).context("could not write the script")?;
+        let _script = RemoveOnDrop(&script);
         let python = if cfg!(windows) { "python" } else { "python3" };
         let command = json!({
             "command": format!("{python} \"{}\"", script.display()),
             "timeout_seconds": args.timeout_seconds,
         });
-        let result = self.run_command(&command.to_string()).await;
-        let _ = fs::remove_file(&script);
-        result
+        self.run_command(&command.to_string()).await
     }
 
     async fn run_command(&self, arguments: &str) -> Result<String> {
@@ -913,6 +920,7 @@ impl ToolExecutor {
                 status?
             }
             Err(_) => {
+                drop(group);
                 let _ = child.kill().await;
                 stdout_task.abort();
                 stderr_task.abort();
@@ -969,6 +977,29 @@ impl Drop for ProcessGroup {
                 kill(-id, SIGKILL);
             }
         }
+        // No groups to signal here: `taskkill /T` follows the shell to what it
+        // started, for as long as the shell itself is still there to follow.
+        #[cfg(windows)]
+        if let Some(id) = self.0 {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &id.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+}
+
+/// A temporary file, gone however the work with it ends.
+struct RemoveOnDrop<'a>(&'a Path);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
     }
 }
 

@@ -1432,6 +1432,78 @@ async fn esc_esc_rewinds_to_the_previous_prompt() {
     assert!(app.rewind_armed.is_none());
 }
 
+/// Give `app` a session on disk, as a real one has.
+fn with_session(app: &mut App) {
+    app.config.no_session = false;
+    let store = SessionStore::new(&app.config.paths, app.config.workspace.clone());
+    app.session = Some(store.create("test".into(), "test-model".into(), app.messages.clone()).unwrap());
+    app.session_store = Some(store);
+}
+
+/// A turn that wrote `text` into `name`, as the file tools journal it.
+fn edited_turn(app: &mut App, prompt: &str, name: &str, text: &str) {
+    app.push_entry(Entry::new(EntryKind::User, prompt));
+    app.messages.push(serde_json::json!({"role": "user", "content": prompt}));
+    app.turn_prompt = prompt.to_owned();
+    app.journal = crate::checkpoint::Journal::recording(app.config.workspace.clone());
+    let path = app.config.workspace.join(name);
+    app.journal.before(&path);
+    std::fs::write(&path, text).unwrap();
+    app.keep_edits();
+}
+
+#[test]
+fn rollback_puts_files_back_to_before_a_turn() {
+    let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
+    with_session(&mut app);
+    let file = app.config.workspace.join("a.txt");
+    let read = || std::fs::read_to_string(&file).ok();
+    edited_turn(&mut app, "write it", "a.txt", "one\n");
+    assert!(app.entries.last().unwrap().text.starts_with("Edited 1 file +1"), "{:?}", app.entries.last());
+    edited_turn(&mut app, "change it", "a.txt", "two\n");
+
+    app.slash_command("/checkpoints");
+    let listed = app.entries.last().unwrap().text.clone();
+    assert!(listed.contains("  1. ") && listed.contains("change it") && listed.contains("  2. "), "{listed}");
+
+    // The last turn, then the one before it.
+    app.slash_command("/rollback");
+    assert_eq!(read().as_deref(), Some("one\n"));
+    app.slash_command("/rollback");
+    assert_eq!(read(), None, "the first turn made the file");
+    app.slash_command("/rollback");
+    assert!(
+        app.status.contains("nothing to put back") || app.entries.last().unwrap().text.contains("nothing to put back")
+    );
+    assert!(
+        app.messages.iter().filter(|message| message["content"].to_string().contains("undid the edits")).count() == 2,
+        "the model hears of both"
+    );
+    let shown = entries_from_messages(&app.messages);
+    assert_eq!(shown.iter().filter(|entry| entry.text.ends_with("since undone")).count(), 2, "{shown:?}");
+}
+
+#[test]
+fn rollback_asks_before_it_writes_over_other_changes() {
+    let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
+    with_session(&mut app);
+    edited_turn(&mut app, "write it", "a b.txt", "one\n");
+    let file = app.config.workspace.join("a b.txt");
+    std::fs::write(&file, "by hand\n").unwrap();
+    app.slash_command("/rollback a b.txt");
+    assert!(app.entries.last().unwrap().text.contains("--force"), "{:?}", app.entries.last());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "by hand\n");
+    app.slash_command("/rollback a b.txt --force");
+    assert!(!file.exists());
+    app.slash_command("/rollback 1");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "by hand\n", "what was there is kept");
+
+    app.running = Some(tokio::runtime::Runtime::new().unwrap().spawn(async {}));
+    app.slash_command("/rollback");
+    assert!(app.entries.last().unwrap().text.contains("Stop it first"));
+    app.running = None;
+}
+
 #[test]
 fn approval_modal_spells_out_the_choices() {
     let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
@@ -3519,4 +3591,38 @@ async fn panels_open_mid_turn_and_a_decision_shows_over_them() {
     let after = render(&mut app, 100, 30);
     assert!(after.contains("CONFIGURATION") && !after.contains("YOUR CALL"), "{after}");
     app.running.take().unwrap().abort();
+}
+
+/// While a tool runs, a spinner tick redraws only that tool's rows. What it
+/// leaves on screen has to be what wrapping everything again would.
+#[test]
+fn a_spinner_tick_redraws_only_the_running_tool() {
+    let (_directory, mut app) = test_app("http://127.0.0.1:9/v1");
+    let running = |command: &str| {
+        Entry::tool(ui::ToolCall {
+            output: "building…".to_owned(),
+            full: "building…\nline 2\nline 3".to_owned(),
+            ..ui::ToolCall::running("bash", command)
+        })
+    };
+    app.push_entry(Entry::new(EntryKind::User, "build it".to_owned()));
+    app.push_entry(running("cargo build"));
+    let check = |app: &mut App, tick: usize, glyph: &str| {
+        app.wrapped_transcript(80, glyph, tick);
+        app.wrapped_transcript(80, "Z", tick + 1);
+        let (_, ticked) = app.transcript_cache.take().unwrap();
+        let whole = app.wrapped_transcript(80, "Z", tick + 1);
+        assert_eq!(ticked.lines, whole.lines);
+        assert_eq!(ticked.spans, whole.spans);
+        assert!(whole.lines.iter().any(|line| line.to_string().contains('Z')), "{:?}", whole.lines);
+    };
+    check(&mut app, 0, "X");
+    app.cursor = Some(1);
+    check(&mut app, 2, "X");
+    // With something below it, or another tool running above, everything is
+    // wrapped again.
+    app.push_entry(Entry::new(EntryKind::Assistant, "meanwhile…".to_owned()));
+    check(&mut app, 4, "X");
+    app.push_entry(running("cargo test"));
+    check(&mut app, 6, "X");
 }

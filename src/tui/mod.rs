@@ -74,6 +74,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/fork", "Continue this conversation in a new session"),
     ("/resume", "Resume a saved session"),
     ("/rename", "Rename this session"),
+    ("/checkpoints", "What each turn changed in your files"),
+    ("/rollback", "Put files back to before a turn: [number] [file] [--force]"),
     ("/compact", "Compact the conversation's context"),
     ("/repair", "Fix session history a provider keeps rejecting"),
     ("/memory", "What Abacus remembers here: list, forget"),
@@ -271,6 +273,7 @@ enum ConfigKey {
     ReviewModel,
     SubagentModel,
     CompactionModel,
+    AuditModel,
     ModelAdvanced,
     ContextWindow,
     MaxOutput,
@@ -304,6 +307,7 @@ enum ConfigKey {
     ProjectTrust,
     TokenCompression,
     IdleCompaction,
+    GoalAudit,
     AgentAdvanced,
     OneStream,
     TraceLogging,
@@ -629,6 +633,9 @@ struct App {
     /// Wrapped transcript rows, memoised across frames. Re-wrapping the whole
     /// scrollback is the one genuinely expensive thing on the draw path, so it
     /// is recomputed only when the content, width, or spinner phase changes.
+    /// What the running turn's file tools changed, and what was asked of it.
+    journal: crate::checkpoint::Journal,
+    turn_prompt: String,
     transcript_cache: Option<(TranscriptKey, ui::Transcript)>,
     follow: bool,
     scroll: u16,
@@ -968,6 +975,10 @@ fn debug_log(line: &str) {
 fn install_terminal_guards() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // The turn reports this one itself, and the interface goes on.
+        if crate::agent::panic_is_caught() {
+            return;
+        }
         restore_terminal();
         previous(info);
         // After the panic message, so the pointer to the recovered text is the
@@ -1236,6 +1247,12 @@ fn folded_rule(folded: &crate::compaction::Folded) -> String {
     format!("{what} · {} message{plural}, about {} tokens", folded.messages, ui::format_count(folded.tokens as u64))
 }
 
+/// What a turn did to the files, under it.
+fn edits_line(edits: &crate::checkpoint::TurnEdits) -> String {
+    let tally = crate::checkpoint::tally(&edits.files);
+    if edits.undone { format!("Edited {tally}, since undone") } else { format!("Edited {tally}") }
+}
+
 fn entries_from_messages(messages: &[Value]) -> Vec<Entry> {
     let mut entries = Vec::new();
     for message in messages {
@@ -1243,6 +1260,10 @@ fn entries_from_messages(messages: &[Value]) -> Vec<Entry> {
         // stands where compaction folded the middle away.
         if let Some(folded) = crate::compaction::Folded::marked_by(message) {
             entries.push(Entry::new(EntryKind::Rule, folded_rule(&folded)));
+            continue;
+        }
+        if let Some(edits) = crate::checkpoint::TurnEdits::marked_by(message) {
+            entries.push(Entry::new(EntryKind::System, edits_line(&edits)));
             continue;
         }
         let role = message["role"].as_str().unwrap_or_default();
@@ -1256,7 +1277,7 @@ fn entries_from_messages(messages: &[Value]) -> Vec<Entry> {
         match role {
             // A screenshot a tool showed the model: nobody said it.
             "user" if crate::agent::is_tool_images(content) => {}
-            // What the model was told of edits undone in the desktop app.
+            // What the model was told of edits the person undid.
             "user" if crate::checkpoint::is_undo_note(content) => {
                 entries.push(Entry::new(EntryKind::System, crate::checkpoint::undo_shown(content)))
             }
@@ -1280,7 +1301,8 @@ fn entries_from_messages(messages: &[Value]) -> Vec<Entry> {
             // resumed tool rows keep their pass/fail colouring.
             "tool" => {
                 let mut call = ToolCall::running(message["name"].as_str().unwrap_or("tool"), "");
-                settle(&mut call, content, crate::agent::tool_result_refused(content), None);
+                let refused = crate::agent::tool_result_refused(content) || content.starts_with(crate::agent::STOPPED);
+                settle(&mut call, content, refused, None);
                 entries.push(Entry::tool(call));
             }
             _ => {}
@@ -1476,6 +1498,8 @@ impl App {
             completion_index: 0,
             completion_dismissed: false,
             transcript_cache: None,
+            journal: Default::default(),
+            turn_prompt: String::new(),
             follow: true,
             scroll: 0,
             transcript_height: 1,
@@ -1801,6 +1825,7 @@ impl App {
                 }
                 AgentEvent::Done { messages, reason } => {
                     self.messages = messages;
+                    self.keep_edits();
                     // Resynthe live ctx estimate from the authoritative messages.
                     self.ctx_chars = message_chars(&self.messages);
                     // A turn that ended by itself carries an active goal on,
@@ -1875,6 +1900,7 @@ impl App {
                 AgentEvent::Failed { error, messages } => {
                     self.close_turn();
                     self.messages = messages;
+                    self.keep_edits();
                     self.ctx_chars = message_chars(&self.messages);
                     self.last_outcome = Some(TurnOutcome::Failed);
                     self.approval = None;
@@ -1908,6 +1934,7 @@ impl App {
         {
             self.remote_turn_ended(crate::remote::protocol::DoneReason::Failed);
             self.close_turn();
+            self.keep_edits();
             self.fail(
                 "The turn ended unexpectedly. Partial output was kept — \
                  send a message to continue.",
@@ -1920,12 +1947,36 @@ impl App {
         changed
     }
 
+    /// Where this session's checkpoints are kept: what each turn's file tools
+    /// changed, both sides.
+    pub(super) fn checkpoints(&self) -> Option<std::path::PathBuf> {
+        let session = self.session.as_ref()?;
+        Some(self.config.paths.root.join("checkpoints").join(session.id.to_string()))
+    }
+
+    /// Keep what the turn that ended changed through the file tools, so it can
+    /// be put back, and say what that was.
+    fn keep_edits(&mut self) {
+        let journal = std::mem::take(&mut self.journal);
+        let Some(directory) = self.checkpoints() else { return };
+        match journal.finish(&directory, &self.turn_prompt) {
+            Ok(Some(edits)) => {
+                self.say(format!("{} · /rollback puts them back", edits_line(&edits)));
+                self.messages.push(edits.marker());
+            }
+            Ok(None) => {}
+            Err(error) => self.say(format!("Could not keep this turn's edits for /rollback: {error:#}")),
+        }
+    }
+
     /// The turn is over, however it ended: it reported back, so there is no
     /// half-finished reply to recover, and nothing of it is still in flight.
     fn close_turn(&mut self) {
         crate::recovery::clear();
         self.mailbox.set_working(false);
         self.running = None;
+        self.approval = None;
+        self.question = None;
         self.turn_started = None;
         self.tool_started = None;
         self.receiving_delta = false;
@@ -2123,6 +2174,9 @@ impl App {
         self.entries.truncate(entry_index);
         self.entries_rev = self.entries_rev.wrapping_add(1);
         self.clear_cursor();
+        let edited = self.messages[message_index..]
+            .iter()
+            .any(|message| crate::checkpoint::TurnEdits::marked_by(message).is_some_and(|edits| !edits.undone));
         self.messages.truncate(message_index);
         self.ctx_chars = message_chars(&self.messages);
         self.clear_draft();
@@ -2135,7 +2189,13 @@ impl App {
             remote.entries_dropped(first_dropped);
         }
         self.send_remote_snapshot(SnapshotReason::Requested);
-        self.status = "rewound — edit and resend, or esc esc to step further back".to_owned();
+        self.status = if edited {
+            // Rewinding is about the conversation; files are only put back
+            // when asked.
+            "rewound — its file edits still stand, /rollback puts them back".to_owned()
+        } else {
+            "rewound — edit and resend, or esc esc to step further back".to_owned()
+        };
     }
 
     fn start_turn(&mut self, display_prompt: String, effective_prompt: String, display: bool) {
@@ -2151,6 +2211,11 @@ impl App {
         self.last_outcome = None;
         self.clear_draft();
         self.cancel.store(false, Ordering::Relaxed);
+        self.turn_prompt = display_prompt.clone();
+        self.journal = match self.session_store {
+            Some(_) => crate::checkpoint::Journal::recording(self.config.workspace.clone()),
+            None => Default::default(),
+        };
         let user_entry = display.then(|| self.push_entry(Entry::new(EntryKind::User, display_prompt.clone())));
         if let Some(remote) = &mut self.remote {
             if let Some(entry) = user_entry {
@@ -2214,6 +2279,7 @@ impl App {
             session_id: self.session.as_ref().map(|session| session.id.to_string()),
             workers: self.workers.clone(),
             peers: self.peers(),
+            journal: self.journal.clone(),
             ..self.state.turn(&self.config, self.services.clone())
         }
     }
@@ -3022,10 +3088,10 @@ impl App {
         true
     }
 
-    /// Ask a running turn to stop. The first request is cooperative: the turn
-    /// finishes its current tool, reports everything it did, and the transcript
-    /// keeps it. A second request — while the first is still pending — escalates
-    /// to a hard abort, which is the old behaviour and does lose the turn.
+    /// Ask a running turn to stop. The turn ends whatever it is doing at once,
+    /// a running command included, and reports everything it did. A second
+    /// request, while the first is still pending, aborts it outright and loses
+    /// what it had not reported.
     ///
     /// Returns true when it escalated.
     fn request_interrupt(&mut self) -> bool {
@@ -3046,6 +3112,7 @@ impl App {
             // An aborted turn never reports `Done`; settle the browsers here.
             self.remote_turn_ended(crate::remote::protocol::DoneReason::Interrupted);
             self.approval = None;
+            self.question = None;
             self.receiving_delta = false;
             // The aborted task will never send its `ToolFinished`, so settle
             // the open tool row here — otherwise it spins forever.
@@ -3055,6 +3122,7 @@ impl App {
                 call.output = "interrupted".to_owned();
                 call.duration_ms = elapsed;
             }
+            self.keep_edits();
             self.say("Interrupted.");
             self.stop_timers();
             self.status = "interrupted".to_owned();

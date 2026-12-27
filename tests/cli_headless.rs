@@ -1510,3 +1510,314 @@ async fn app_server_shows_a_turns_edits_and_undoes_them() {
     drop(input);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await;
 }
+
+/// One bash call with `$command`, then an answer once its result is in.
+macro_rules! runs_once {
+    ($command:literal) => {
+        |request: &str| {
+            if request.contains("run the check") && !request.contains("\"role\":\"tool\"") {
+                let arguments = serde_json::json!({"command": $command}).to_string();
+                let call = serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": 0, "id": "call_1", "type": "function",
+                    "function": {"name": "bash", "arguments": arguments},
+                }]}}]});
+                let finish = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+                return format!("data: {call}\n\ndata: {finish}\n\ndata: {MODEL_USAGE}\n\ndata: [DONE]\n\n");
+            }
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Done.\"}}}}]}}\n\ndata: {MODEL_USAGE}\n\ndata: [DONE]\n\n"
+            )
+        }
+    };
+}
+
+/// Start a YOLO turn in an app server, interrupt it when `stop_at` sees the
+/// message to stop on, and return how it ended with everything it said.
+async fn turn_ends(
+    answer: fn(&str) -> String,
+    stop_at: fn(&serde_json::Value) -> bool,
+) -> (Option<String>, Vec<serde_json::Value>, std::time::Duration) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (model, _requests) = scripted_model_endpoint(answer);
+    let sync = sync_server::SyncServer::start("secret-token").await;
+    let device = SignedIn::new(&sync, "secret-token");
+    let mut child = device
+        .command(&model, &["app-server"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let frame = |value: serde_json::Value| format!("{value}\n");
+    for request in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "config/value/write", "params": {"key": "mode", "value": "yolo"}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "turn/start", "params": {"text": "run the check"}}),
+    ] {
+        input.write_all(frame(request).as_bytes()).await.unwrap();
+    }
+    let mut seen = Vec::new();
+    let mut stopped = None;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if stopped.is_none() && stop_at(&message) {
+                stopped = Some(std::time::Instant::now());
+                let stop = serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "turn/interrupt", "params": {}});
+                input.write_all(frame(stop).as_bytes()).await.unwrap();
+            }
+            let status = message["params"]["status"].as_str().map(str::to_owned);
+            let completed = message["method"] == "turn/completed";
+            seen.push(message);
+            if completed {
+                return status;
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let took = stopped.map(|at| at.elapsed()).unwrap_or_default();
+    let _ = child.kill().await;
+    (ended, seen, took)
+}
+
+/// Issue #21: a command with a character outside ASCII panicked the turn's
+/// task, and the thread stayed "working" for good.
+#[tokio::test]
+async fn app_server_runs_a_command_with_characters_outside_ascii() {
+    let (ended, seen, _) = turn_ends(runs_once!("echo '∀ x → naïve' 2>&1 | tail -14"), |_| false).await;
+    assert_eq!(ended.as_deref(), Some("completed"), "{seen:#?}");
+    assert!(seen.iter().any(|message| message["params"]["item"].to_string().contains("∀ x → naïve")), "{seen:#?}");
+}
+
+/// Stop ends a running command and its turn at once.
+#[cfg(unix)]
+#[tokio::test]
+async fn app_server_stop_kills_the_running_command() {
+    let (ended, seen, took) = turn_ends(runs_once!("sleep 60"), |message| {
+        message["method"] == "item/started" && message["params"]["item"].to_string().contains("sleep 60")
+    })
+    .await;
+    assert_eq!(ended.as_deref(), Some("interrupted"), "{seen:#?}");
+    assert!(took < std::time::Duration::from_secs(5), "stopping took {took:?}");
+}
+
+/// Stop ends a turn that waits on a question nobody answers.
+#[tokio::test]
+async fn app_server_stop_ends_a_turn_waiting_on_a_question() {
+    fn asks(_request: &str) -> String {
+        let arguments = serde_json::json!({"question": "Which one?", "options": [{"label": "A"}]}).to_string();
+        let call = serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "ask_user", "arguments": arguments},
+        }]}}]});
+        let finish = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+        format!("data: {call}\n\ndata: {finish}\n\ndata: {MODEL_USAGE}\n\ndata: [DONE]\n\n")
+    }
+    let (ended, seen, took) = turn_ends(asks, |message| message["method"] == "tool/requestUserInput").await;
+    assert_eq!(ended.as_deref(), Some("interrupted"), "{seen:#?}");
+    assert!(took < std::time::Duration::from_secs(5), "stopping took {took:?}");
+}
+
+/// A running `abacus app-server`, spoken to one request at a time.
+struct AppServer {
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    asked: i64,
+    /// Every notification so far.
+    heard: Vec<serde_json::Value>,
+}
+
+impl AppServer {
+    /// Start one in YOLO mode.
+    async fn start(device: &SignedIn, model: &str) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = device
+            .command(model, &["app-server"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut server = Self { child, input, lines, asked: 0, heard: Vec::new() };
+        server.call("initialize", serde_json::json!({})).await;
+        server.call("config/value/write", serde_json::json!({"key": "mode", "value": "yolo"})).await;
+        server
+    }
+
+    async fn hear(&mut self, until: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let line = self.lines.next_line().await.unwrap().expect("the app server is still there");
+                let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let found = until(&message);
+                if message.get("method").is_some() {
+                    self.heard.push(message.clone());
+                }
+                if found {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("an answer in time")
+    }
+
+    /// Ask, and return the whole answer.
+    async fn call(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use tokio::io::AsyncWriteExt;
+        self.asked += 1;
+        let id = self.asked;
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        self.hear(|message| message["id"] == id && message.get("method").is_none()).await
+    }
+
+    /// Run a turn to its end.
+    async fn turn(&mut self, text: &str) -> serde_json::Value {
+        self.call("turn/start", serde_json::json!({"text": text})).await;
+        self.hear(|message| message["method"] == "turn/completed").await
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+/// One tool call, as the test model makes it.
+fn calls_tool(name: &str, arguments: serde_json::Value) -> String {
+    let call = serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+        "index": 0, "id": "call_1", "type": "function",
+        "function": {"name": name, "arguments": arguments.to_string()},
+    }]}}]});
+    let finish = r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#;
+    format!("data: {call}\n\ndata: {finish}\n\ndata: {MODEL_USAGE}\n\ndata: [DONE]\n\n")
+}
+
+/// An answer in words, as the test model gives it.
+fn says(text: &str) -> String {
+    let delta = serde_json::json!({"choices": [{"delta": {"content": text}}]});
+    format!("data: {delta}\n\ndata: {MODEL_USAGE}\n\ndata: [DONE]\n\n")
+}
+
+/// Every turn that edited files can be gone back to, whole or one file, and
+/// changes made by someone else are not written over unasked.
+#[tokio::test]
+async fn app_server_rolls_back_to_any_turn() {
+    // Turn N writes N into both files, one call after the other.
+    fn answer(request: &str) -> String {
+        let turn = ["third", "second", "first"].iter().find(|turn| request.contains(&format!("the {turn} turn")));
+        let Some(turn) = turn else { return says("Done.") };
+        for name in ["a.txt", "b.txt"] {
+            if !request.contains(&format!("{turn} in {name}")) {
+                let content = format!("{turn} in {name}\n");
+                return calls_tool("write_file", serde_json::json!({"path": name, "content": content}));
+            }
+        }
+        says("Done.")
+    }
+    let (model, requests) = scripted_model_endpoint(answer);
+    let sync = sync_server::SyncServer::start("secret-token").await;
+    let device = SignedIn::new(&sync, "secret-token");
+    let read = |name: &str| std::fs::read_to_string(device.directory.path().join("work").join(name)).ok();
+    let mut server = AppServer::start(&device, &model).await;
+    for turn in ["first", "second", "third"] {
+        server.turn(&format!("the {turn} turn")).await;
+    }
+    assert_eq!(read("a.txt").as_deref(), Some("third in a.txt\n"));
+
+    let listed = server.call("checkpoints/list", serde_json::json!({})).await;
+    let checkpoints = listed["result"]["checkpoints"].as_array().cloned().unwrap_or_default();
+    let prompts: Vec<_> = checkpoints.iter().map(|one| one["prompt"].as_str().unwrap_or_default()).collect();
+    assert_eq!(prompts, ["the third turn", "the second turn", "the first turn"], "{listed}");
+    let second = checkpoints[1]["id"].clone();
+
+    // One file of one turn, as it changed there.
+    let diff = server.call("thread/diff/read", serde_json::json!({"checkpoint": second, "file": "a.txt"})).await;
+    let diff = diff["result"]["diff"].as_str().unwrap_or_default();
+    assert!(diff.contains("-first in a.txt\n+second in a.txt") && !diff.contains("b.txt"), "{diff}");
+
+    // Back to before the second turn, for one file.
+    let back = server.call("checkpoints/rollback", serde_json::json!({"checkpoint": second, "file": "a.txt"})).await;
+    assert_eq!(back["result"]["files"], serde_json::json!(["a.txt"]), "{back}");
+    assert_eq!(read("a.txt").as_deref(), Some("first in a.txt\n"));
+    assert_eq!(read("b.txt").as_deref(), Some("third in b.txt\n"));
+
+    // The other was since changed by hand: said, and left alone until forced.
+    std::fs::write(device.directory.path().join("work/b.txt"), "mine\n").unwrap();
+    let refused = server.call("checkpoints/rollback", serde_json::json!({"checkpoint": second})).await;
+    assert_eq!(refused["result"], serde_json::json!({"changed": ["b.txt"]}), "{refused}");
+    assert_eq!(read("b.txt").as_deref(), Some("mine\n"));
+    let forced = server.call("checkpoints/rollback", serde_json::json!({"checkpoint": second, "force": true})).await;
+    assert_eq!(forced["result"]["files"], serde_json::json!(["b.txt"]), "{forced}");
+    assert_eq!(read("b.txt").as_deref(), Some("first in b.txt\n"));
+    // What was there is a checkpoint of its own.
+    let saved = forced["result"]["saved"].clone();
+    let restored = server.call("checkpoints/rollback", serde_json::json!({"checkpoint": saved})).await;
+    assert_eq!(restored["result"]["files"], serde_json::json!(["b.txt"]), "{restored}");
+    assert_eq!(read("b.txt").as_deref(), Some("mine\n"));
+
+    server.turn("and now?").await;
+    let sent = requests.lock().unwrap().clone();
+    let last = sent.iter().rev().find(|request| request.contains("and now?")).unwrap();
+    assert!(last.contains("undid the edits you made"), "the model hears its files changed under it");
+    server.stop().await;
+}
+
+/// With the goal audit on, a goal the model calls complete is checked by an
+/// agent that did not do the work: what is missing goes back to the model,
+/// and only a passed check ends the goal.
+#[tokio::test]
+async fn app_server_checks_a_goal_before_it_counts_as_complete() {
+    fn answer(request: &str) -> String {
+        if request.contains("You check whether a goal was met") {
+            // The auditor looks for itself.
+            return if !request.contains("\"role\":\"tool\"") {
+                calls_tool("glob", serde_json::json!({"pattern": "*.txt"}))
+            } else if request.contains("done.txt") {
+                says("Looked.\n\nPASS\ndone.txt exists")
+            } else {
+                says("Looked.\n\nFAIL\nthere is no finished file")
+            };
+        }
+        if !request.contains("make the finished file") {
+            return says("Done.");
+        }
+        let complete = || calls_tool("goal_update", serde_json::json!({"status": "complete", "note": "it is made"}));
+        if request.contains("An independent check agrees") {
+            says("Finished.")
+        } else if request.contains("Wrote done.txt") {
+            complete()
+        } else if request.contains("there is no finished file") {
+            calls_tool("write_file", serde_json::json!({"path": "done.txt", "content": "yes\n"}))
+        } else {
+            complete()
+        }
+    }
+    let (model, requests) = scripted_model_endpoint(answer);
+    let sync = sync_server::SyncServer::start("secret-token").await;
+    let device = SignedIn::new(&sync, "secret-token");
+    let mut server = AppServer::start(&device, &model).await;
+    let on = server.call("config/value/write", serde_json::json!({"key": "goal_audit", "value": true})).await;
+    assert!(on.get("error").is_none(), "{on}");
+    server.call("command/run", serde_json::json!({"name": "goal", "argument": "make the finished file"})).await;
+    server.hear(|message| message["method"] == "turn/completed").await;
+
+    let goals = server.heard.iter().filter(|message| message["method"] == "thread/goal/updated");
+    let statuses: Vec<_> = goals.map(|message| message["params"]["goal"]["status"].clone()).collect();
+    assert_eq!(statuses.last(), Some(&serde_json::json!("complete")), "{statuses:?}");
+    assert!(device.directory.path().join("work/done.txt").exists(), "the first check sent the model back to work");
+    let sent = requests.lock().unwrap().clone();
+    let checks: Vec<_> = sent.iter().filter(|request| request.contains("You check whether a goal was met")).collect();
+    assert_eq!(checks.len(), 4, "two checks, each looking before it judged");
+    assert!(checks[0].contains("it is made"), "the auditor hears what the model says it did");
+    server.stop().await;
+}

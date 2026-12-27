@@ -44,6 +44,8 @@ impl App {
             "/feedback" => self.open_feedback(),
             "/remote" => self.remote_command(argument),
             "/compact" => self.compact_command(),
+            "/checkpoints" => self.checkpoints_command(),
+            "/rollback" | "/undo" => self.rollback_command(argument),
             "/repair" => self.repair_command(),
             "/memory" | "/memories" => self.memory_command(argument),
             // A `/name` that is a skill or a plugin command is not a slash
@@ -84,6 +86,76 @@ impl App {
         };
         if let Some(remote) = &mut self.remote {
             remote.mode_changed(mode, "set in the terminal");
+        }
+    }
+
+    /// `/checkpoints`: every turn that edited files, newest first, numbered as
+    /// `/rollback` takes them.
+    fn checkpoints_command(&mut self) {
+        let checkpoints = self.checkpoints().map(|directory| crate::checkpoint::list(&directory)).unwrap_or_default();
+        if checkpoints.is_empty() {
+            return self.say("No turn in this session has edited files yet.");
+        }
+        let mut text = "What each turn changed in your files, newest first:".to_owned();
+        for (index, checkpoint) in checkpoints.iter().take(20).enumerate() {
+            let at = chrono::DateTime::parse_from_rfc3339(&checkpoint.at)
+                .map(|at| at.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string())
+                .unwrap_or_default();
+            let undone = if checkpoint.undone { ", undone" } else { "" };
+            let prompt = crate::text::clip(&checkpoint.prompt, 60, "…");
+            let tally = crate::checkpoint::tally(&checkpoint.files);
+            text.push_str(&format!("\n{:>3}. {at} · {tally}{undone} · {prompt}", index + 1));
+            for file in checkpoint.files.iter().take(6) {
+                text.push_str(&format!("\n     {} +{} −{}", file.path, file.added, file.removed));
+            }
+            if checkpoint.files.len() > 6 {
+                text.push_str(&format!("\n     and {} more", checkpoint.files.len() - 6));
+            }
+        }
+        text.push_str("\n/rollback 2 puts every file back to before turn 2; /rollback 2 src/main.rs only that one.");
+        self.say(text);
+    }
+
+    /// `/rollback [number] [file] [--force]`: put files back to before a turn,
+    /// the last one that still stands when no number is given.
+    fn rollback_command(&mut self, argument: &str) {
+        use crate::checkpoint::Rollback;
+        if self.running.is_some() {
+            return self.fail("A turn is running. Stop it first, then /rollback.");
+        }
+        let mut words: Vec<&str> = argument.split_whitespace().collect();
+        let force = words.contains(&"--force");
+        words.retain(|word| *word != "--force");
+        let number = words.first().and_then(|word| word.parse::<usize>().ok());
+        let file = words[usize::from(number.is_some())..].join(" ");
+        let file = (!file.is_empty()).then_some(file.as_str());
+
+        let Some(directory) = self.checkpoints() else { return self.fail("No turn has edited files yet.") };
+        let checkpoints = crate::checkpoint::list(&directory);
+        let picked = match number {
+            Some(number) => number.checked_sub(1).and_then(|index| checkpoints.get(index)),
+            None => checkpoints.iter().find(|one| {
+                !one.undone && file.is_none_or(|file| one.files.iter().any(|changed| changed.path == file))
+            }),
+        };
+        let Some(picked) = picked else {
+            return self.fail("There is nothing to put back. /checkpoints lists what each turn changed.");
+        };
+        match crate::checkpoint::rollback(&directory, &picked.id, &self.config.workspace, file, force) {
+            Err(error) => self.fail(format!("Could not roll back: {error:#}")),
+            Ok(Rollback::Changed(changed)) => self.fail(format!(
+                "Not rolled back: {} changed since, by something other than the agent's edits. \
+                 Add --force to go back anyway; what is there now is kept as a checkpoint.",
+                changed.join(", ")
+            )),
+            Ok(Rollback::Done { files, undone, saved }) => {
+                crate::checkpoint::mark_undone(&mut self.messages, &undone);
+                let note = crate::checkpoint::undo_note(&files);
+                let kept = saved.map_or("", |_| " What was there is /rollback 1.");
+                self.say(format!("{}.{kept}", crate::checkpoint::undo_shown(&note)));
+                self.messages.push(json!({"role": "user", "content": note}));
+                self.persist_session();
+            }
         }
     }
 

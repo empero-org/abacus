@@ -28,6 +28,17 @@ pub struct Goal {
     /// Turns in a row that ended without calling a single tool.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub idle_turns: u32,
+    /// Times in a row an independent check found the goal not met.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed_audits: u32,
+}
+
+/// What the model says is done, as it stood when it said so.
+pub struct Claim {
+    id: Uuid,
+    pub objective: String,
+    /// The model's own account of what it did.
+    pub note: String,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -48,6 +59,10 @@ pub enum Next {
 /// would otherwise start turns forever.
 const IDLE_TURNS: u32 = 2;
 
+/// Failed checks in a row before the goal pauses: the model and its auditor
+/// disagree by then, and the person settles it.
+const FAILED_AUDITS: u32 = 3;
+
 /// How the prompt that carries a goal on begins. Nobody typed it, so the
 /// transcripts show it as a marker rather than as a message.
 const CARRY_ON: &str = "[goal not done] ";
@@ -65,6 +80,7 @@ impl Goal {
             iterations: 0,
             note: None,
             idle_turns: 0,
+            failed_audits: 0,
         })
     }
 }
@@ -158,6 +174,7 @@ impl GoalState {
             }
             goal.status = to;
             goal.idle_turns = 0;
+            goal.failed_audits = 0;
             Ok(goal.clone())
         })
     }
@@ -212,19 +229,63 @@ impl GoalState {
         Some(crate::tools::reply(result))
     }
 
+    /// The claim a `goal_update` call makes, when it is that the active goal
+    /// is met.
+    pub fn claimed_met(&self, arguments: &str) -> Option<Claim> {
+        let args: Update = serde_json::from_str(arguments).ok()?;
+        let goal = self.snapshot().filter(|goal| goal.status == GoalStatus::Active)?;
+        (args.status == GoalStatus::Complete).then(|| Claim {
+            id: goal.id,
+            objective: goal.objective,
+            note: args.note.unwrap_or_default(),
+        })
+    }
+
+    /// Whether the goal is still the active one `claim` was about.
+    pub fn still(&self, claim: &Claim) -> bool {
+        self.snapshot().is_some_and(|goal| {
+            goal.id == claim.id && goal.objective == claim.objective && goal.status == GoalStatus::Active
+        })
+    }
+
+    /// An independent check found the goal not met: it stays active and the
+    /// model reads what is missing, until the two have disagreed too often.
+    pub fn not_met(&self, findings: &str) -> Result<String> {
+        self.change(|goal| {
+            goal.failed_audits = goal.failed_audits.saturating_add(1);
+            if goal.failed_audits < FAILED_AUDITS {
+                return Ok(format!(
+                    "The goal is still active: an independent check found it is not met yet.\n{findings}\n\
+                     Take care of that, verify it, then mark the goal complete again. If the check is wrong, say \
+                     why in the note."
+                ));
+            }
+            goal.status = GoalStatus::Paused;
+            goal.failed_audits = 0;
+            let findings: String = findings.chars().take(3_000).collect();
+            goal.note = Some(format!("Paused: {FAILED_AUDITS} checks in a row found it not met. The last: {findings}"));
+            Ok(format!(
+                "The goal is now Paused: {FAILED_AUDITS} independent checks in a row found it not met. The last:\n\
+                 {findings}\nStop here, and tell the user where you and the check disagree."
+            ))
+        })
+    }
+
     fn update(&self, arguments: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Args {
-            status: GoalStatus,
-            note: Option<String>,
-        }
-        let args: Args = serde_json::from_str(arguments).context("invalid goal status")?;
+        let args: Update = serde_json::from_str(arguments).context("invalid goal status")?;
         self.change(|goal| {
             goal.status = args.status;
             goal.note = args.note.map(|note| note.chars().take(4_000).collect());
             Ok(format!("Goal is now {:?}.", goal.status))
         })
     }
+}
+
+/// The arguments of `goal_update`.
+#[derive(Deserialize)]
+struct Update {
+    status: GoalStatus,
+    note: Option<String>,
 }
 
 /// Whether a user message is the prompt that carried a goal on (see
@@ -284,6 +345,33 @@ mod tests {
         state.set(Some(Goal::new("Ship the parser").unwrap())).unwrap();
         state.pause().unwrap();
         assert_eq!(state.after_turn(true), None, "a paused goal waits for the person");
+    }
+
+    #[test]
+    fn a_goal_found_not_met_stays_active_until_that_repeats() {
+        let state = GoalState::default();
+        let complete = r#"{"status":"complete","note":"all done"}"#;
+        assert!(state.claimed_met(complete).is_none(), "no goal, no claim");
+        state.create("Ship the parser").unwrap();
+        assert!(state.claimed_met(r#"{"status":"paused"}"#).is_none());
+        let claim = state.claimed_met(complete).unwrap();
+        assert_eq!((claim.objective.as_str(), claim.note.as_str()), ("Ship the parser", "all done"));
+        assert!(state.still(&claim));
+        assert!(state.not_met("FAIL: no tests").unwrap().contains("no tests"));
+        assert!(state.is_active());
+        assert!(state.not_met("FAIL: no tests").unwrap().contains("still active"));
+        assert!(state.not_met("FAIL: still no tests").unwrap().contains("Paused"));
+        let goal = state.snapshot().unwrap();
+        assert_eq!(goal.status, GoalStatus::Paused);
+        assert!(goal.note.unwrap().contains("still no tests"));
+        assert!(!state.still(&claim));
+
+        // Resuming starts the count again, and an edited goal is another claim.
+        state.resume().unwrap();
+        assert!(state.not_met("FAIL").unwrap().contains("still active"));
+        assert!(state.still(&claim));
+        state.edit("Ship the parser with tests").unwrap();
+        assert!(!state.still(&claim));
     }
 
     #[test]

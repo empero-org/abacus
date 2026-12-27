@@ -46,6 +46,11 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
                 "Writes the rolling summary of a long session — worth a capable model. Del inherits.",
             ),
             toggled(
+                ConfigKey::AuditModel,
+                "Goal auditor",
+                "Checks finished goals when Goal audit is on. Follows the subagent model; one other than the model doing the work sees more.",
+            ),
+            toggled(
                 ConfigKey::ModelAdvanced,
                 "Advanced overrides",
                 "Per-model context window, max output tokens, tool-call format, and OpenRouter upstream routing.",
@@ -77,6 +82,11 @@ pub(super) const SETTINGS: &[(&str, &[Setting])] = &[
                 ConfigKey::IdleCompaction,
                 "Idle compaction",
                 "When a long session sits idle for about 4½ minutes, summarise it while the prompt cache is still warm, so the next message does not resend the whole history. Not for local servers.",
+            ),
+            toggled(
+                ConfigKey::GoalAudit,
+                "Goal audit",
+                "Before a goal counts as complete, a read-only agent that did not do the work checks it against your files and sends back what is missing. Costs a second agent's tokens; pick its model under Model roles.",
             ),
             toggled(
                 ConfigKey::TokenCompression,
@@ -341,6 +351,7 @@ pub(super) fn row_role(key: ConfigKey) -> Option<&'static str> {
         ConfigKey::ReviewModel => Some("review"),
         ConfigKey::SubagentModel => Some("subagent"),
         ConfigKey::CompactionModel => Some("compaction"),
+        ConfigKey::AuditModel => Some("audit"),
         _ => None,
     }
 }
@@ -571,6 +582,7 @@ impl App {
         self.config.one_stream = self.settings.agent.one_stream;
         self.config.prompt_cache = self.settings.agent.prompt_cache;
         self.config.idle_compaction = self.settings.agent.idle_compaction;
+        self.config.goal_audit = self.settings.agent.goal_audit;
         self.config.trace_enabled = self.settings.trace.enabled;
         // The resolved search backend is what turns use; without this a
         // change here would only take effect on the next launch.
@@ -806,6 +818,7 @@ impl App {
                     self.cancel_idle_compaction();
                 }
             }
+            ConfigKey::GoalAudit => toggle(&mut self.settings.agent.goal_audit),
             ConfigKey::OneStream => toggle(&mut self.settings.agent.one_stream),
             ConfigKey::WindowsShell => {
                 use crate::config::WindowsShell;
@@ -1152,6 +1165,7 @@ impl App {
             ConfigKey::ReviewModel => role("review"),
             ConfigKey::SubagentModel => role("subagent"),
             ConfigKey::CompactionModel => role("compaction"),
+            ConfigKey::AuditModel => role("audit"),
             ConfigKey::Upstreams => {
                 if overrides.upstreams.is_empty() {
                     "any (OpenRouter chooses)".to_owned()
@@ -1295,6 +1309,7 @@ impl App {
             }
             ConfigKey::TokenCompression => on_off(self.settings.agent.token_compression),
             ConfigKey::IdleCompaction => on_off(self.settings.agent.idle_compaction),
+            ConfigKey::GoalAudit => on_off(self.settings.agent.goal_audit),
             ConfigKey::OneStream => on_off(self.settings.agent.one_stream),
             ConfigKey::WindowsShell => self.settings.agent.windows_shell.label().to_owned(),
             ConfigKey::TraceLogging => match (&self.trace, self.settings.trace.enabled) {

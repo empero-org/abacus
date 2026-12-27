@@ -57,6 +57,12 @@ pub const ROLES: &[Role] = &[
         fallback: Some("default"),
     },
     Role {
+        id: "audit",
+        label: "Goal auditor",
+        help: "Checks, when Goal audit is on, whether a goal was really met. A model other than the one doing the work sees more.",
+        fallback: Some("subagent"),
+    },
+    Role {
         id: "compaction",
         label: "Compaction model",
         help: "The rolling summary. Load-bearing for a long session — worth keeping on a capable model.",

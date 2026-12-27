@@ -1616,7 +1616,29 @@ impl App {
     pub(super) fn wrapped_transcript(&mut self, width: u16, spinner: &str, phase: usize) -> &ui::Transcript {
         let key: TranscriptKey = (self.entries_rev, width, phase, self.cursor, self.settings.ui.show_thinking);
         let stale = self.transcript_cache.as_ref().is_none_or(|(cached, _)| *cached != key);
-        if stale {
+        // While a tool runs, the spinner moves several times a second and
+        // nothing else does. The running tool is the last block, so its rows
+        // are replaced where they are and no other block shifts.
+        let spinner_moved = self
+            .transcript_cache
+            .as_ref()
+            .is_some_and(|(cached, _)| (cached.0, cached.1, cached.3, cached.4) == (key.0, key.1, key.3, key.4));
+        let running = |entry: &Entry| entry.tool.as_ref().is_some_and(|call| call.status == ToolStatus::Running);
+        if stale
+            && spinner_moved
+            && let Some(last) = self.entries.len().checked_sub(1)
+            && running(&self.entries[last])
+            && !self.entries[..last].iter().any(running)
+            && let Some((cached, rendered)) = &mut self.transcript_cache
+        {
+            let selected = (self.cursor == Some(last)).then_some(0);
+            let show_thinking = self.settings.ui.show_thinking;
+            let block = ui::transcript(&self.entries[last..], width as usize, spinner, selected, show_thinking);
+            let (start, rows) = rendered.spans[last];
+            rendered.spans[last].1 = block.lines.len();
+            rendered.lines.splice(start..start + rows, block.lines);
+            *cached = key;
+        } else if stale {
             let rendered =
                 ui::transcript(&self.entries, width as usize, spinner, self.cursor, self.settings.ui.show_thinking);
             self.transcript_cache = Some((key, rendered));

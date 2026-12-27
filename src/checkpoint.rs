@@ -158,8 +158,8 @@ impl Journal {
     }
 
     /// Stop recording, and save what the turn changed as a checkpoint under
-    /// `dir`. None when it changed nothing.
-    pub fn finish(&self, dir: &Path) -> Result<Option<TurnEdits>> {
+    /// `dir`, with the `prompt` that asked for it. None when it changed nothing.
+    pub fn finish(&self, dir: &Path, prompt: &str) -> Result<Option<TurnEdits>> {
         let Some(recording) = self.0.lock().unwrap().take() else { return Ok(None) };
         let mut files = Vec::new();
         let mut entries = Vec::new();
@@ -170,14 +170,15 @@ impl Journal {
             if before == after || (now.is_dir() && !now.is_symlink()) {
                 continue;
             }
-            files.push(change(&path, &before, &after));
-            entries.push((path, before, after));
+            let change = change(&path, &before, &after);
+            files.push(change.clone());
+            entries.push((change, before, after));
         }
         if files.is_empty() {
             return Ok(None);
         }
         let checkpoint = new_id();
-        save(dir, &checkpoint, entries, recording.folders.into_iter().collect())?;
+        save(dir, &checkpoint, entries, recording.folders.into_iter().collect(), prompt)?;
         prune(dir);
         Ok(Some(TurnEdits { checkpoint, files, undone: false }))
     }
@@ -305,6 +306,8 @@ fn new_id() -> String {
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    prompt: String,
     files: Vec<Entry>,
     /// Folders the turn made, by workspace-relative path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -318,6 +321,17 @@ struct Entry {
     path: String,
     before: Side,
     after: Side,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<FileChange>,
+    /// This file alone was put back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    undone: bool,
+}
+
+impl Manifest {
+    fn is_undone(&self) -> bool {
+        self.undone || self.files.iter().all(|entry| entry.undone)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -353,7 +367,13 @@ fn hash_file(path: &Path) -> Option<String> {
     }
 }
 
-fn save(dir: &Path, checkpoint: &str, entries: Vec<(String, Kept, Kept)>, folders: Vec<String>) -> Result<()> {
+fn save(
+    dir: &Path,
+    checkpoint: &str,
+    entries: Vec<(FileChange, Kept, Kept)>,
+    folders: Vec<String>,
+    prompt: &str,
+) -> Result<()> {
     let blobs = dir.join("blobs");
     fs::create_dir_all(&blobs).with_context(|| format!("could not create {}", blobs.display()))?;
     let store = |kept: Kept| -> Result<Side> {
@@ -371,11 +391,16 @@ fn save(dir: &Path, checkpoint: &str, entries: Vec<(String, Kept, Kept)>, folder
         })
     };
     let mut files = Vec::new();
-    for (path, before, after) in entries {
-        files.push(Entry { path, before: store(before)?, after: store(after)? });
+    for (change, before, after) in entries {
+        let (path, before, after) = (change.path.clone(), store(before)?, store(after)?);
+        files.push(Entry { path, before, after, change: Some(change), undone: false });
     }
-    let manifest = serde_json::to_vec_pretty(&Manifest { files, folders, undone: false })?;
-    crate::config::atomic_write(&dir.join(format!("{checkpoint}.json")), &manifest, true)
+    let prompt = crate::text::clip(&crate::text::squeeze(prompt), 160, "…");
+    write_manifest(&dir.join(format!("{checkpoint}.json")), &Manifest { prompt, files, folders, undone: false })
+}
+
+fn write_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
+    crate::config::atomic_write(path, &serde_json::to_vec_pretty(manifest)?, true)
 }
 
 /// Keep the newest checkpoints, and the contents they still use.
@@ -440,12 +465,22 @@ fn blob(dir: &Path, side: &Side) -> Option<Vec<u8>> {
     }
 }
 
-/// What the turn under `checkpoint` changed, as a unified diff with git's
-/// headers. A file without text on both sides is named, not shown.
-pub fn diff(dir: &Path, checkpoint: &str) -> Result<String> {
+/// One side of a file as it was recorded, as far as it was kept.
+fn kept(dir: &Path, side: &Side) -> Kept {
+    match (side, blob(dir, side)) {
+        (Side::Missing, _) => Kept::Missing,
+        (_, Some(bytes)) => Kept::File(bytes),
+        _ => Kept::Lost(None),
+    }
+}
+
+/// What the turn under `checkpoint` changed, `only` in one file or in all, as
+/// a unified diff with git's headers. A file without text on both sides is
+/// named, not shown.
+pub fn diff(dir: &Path, checkpoint: &str, only: Option<&str>) -> Result<String> {
     let manifest = load(&manifest_path(dir, checkpoint)?)?;
     let mut out = String::new();
-    for entry in manifest.files {
+    for entry in manifest.files.into_iter().filter(|entry| only.is_none_or(|only| only == entry.path)) {
         let path = &entry.path;
         out.push_str(&format!("diff --git a/{path} b/{path}\n"));
         let old = blob(dir, &entry.before).and_then(|bytes| String::from_utf8(bytes).ok());
@@ -470,61 +505,234 @@ pub fn diff(dir: &Path, checkpoint: &str) -> Result<String> {
     Ok(out)
 }
 
+/// A turn whose edits are kept, as a list of them shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Checkpoint {
+    pub id: String,
+    /// When the turn ended, as RFC 3339.
+    pub at: String,
+    /// What the person had asked for, cut to a line.
+    pub prompt: String,
+    pub files: Vec<FileChange>,
+    /// Every file of it is back to how it was before.
+    pub undone: bool,
+}
+
+/// The session's checkpoints, newest first.
+pub fn list(dir: &Path) -> Vec<Checkpoint> {
+    let mut paths = manifests(dir);
+    paths.sort();
+    let read = |path: &PathBuf| {
+        let id = path.file_stem()?.to_str()?.to_owned();
+        let manifest = load(path).ok()?;
+        let undone = manifest.is_undone();
+        // A checkpoint from before 0.8.6 did not keep the counts.
+        let files = manifest.files.into_iter().map(|entry| match entry.change {
+            Some(change) => change,
+            None => change(&entry.path, &kept(dir, &entry.before), &kept(dir, &entry.after)),
+        });
+        Some(Checkpoint { at: made_at(&id), prompt: manifest.prompt, files: files.collect(), undone, id })
+    };
+    paths.iter().rev().filter_map(read).collect()
+}
+
+/// When the checkpoint `id` was made, which its name starts with.
+fn made_at(id: &str) -> String {
+    let stamp = id.split('-').next().unwrap_or_default();
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%3f")
+        .map(|at| at.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
 /// Put back what the turn under `checkpoint` changed in `root`, if nothing
 /// changed those files since. Returns the files put back.
 pub fn undo(dir: &Path, checkpoint: &str, root: &Path) -> Result<Vec<String>> {
     let path = manifest_path(dir, checkpoint)?;
     let mut manifest = load(&path)?;
-    if manifest.undone {
+    if manifest.is_undone() {
         bail!("that turn's edits were already undone");
     }
-    let mut changed = Vec::new();
-    let mut lost = Vec::new();
-    for entry in &manifest.files {
-        let now = root.join(&entry.path);
-        let current = if now.exists() { hash_file(&now) } else { None };
-        let same = match &entry.after {
-            Side::Missing => !now.exists(),
-            Side::Kept { hash } | Side::Hashed { hash } => current.as_ref() == Some(hash),
-            Side::Lost => false,
-        };
-        if !same {
-            changed.push(entry.path.clone());
-        } else if blob(dir, &entry.before).is_none() {
-            lost.push(entry.path.clone());
-        }
-    }
+    let mut span = Span::default();
+    span.take(&mut manifest, None);
+    let changed = span.changed_since(root);
     if !changed.is_empty() {
         bail!("changed since that turn: {}", changed.join(", "));
     }
-    if !lost.is_empty() {
-        bail!("too large to have been kept: {}", lost.join(", "));
-    }
-    let mut restored = Vec::new();
-    for entry in &manifest.files {
-        let now = root.join(&entry.path);
-        if entry.before == Side::Missing {
-            if now.exists() {
-                fs::remove_file(&now).with_context(|| format!("could not remove {}", entry.path))?;
-            }
-        } else if let Some(bytes) = blob(dir, &entry.before) {
-            if let Some(parent) = now.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            crate::config::atomic_write(&now, &bytes, false)
-                .with_context(|| format!("could not restore {}", entry.path))?;
-        }
-        restored.push(entry.path.clone());
-    }
-    // The folders it made, deepest first, if nothing else is in them.
-    let mut folders = manifest.folders.clone();
-    folders.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
-    for folder in folders {
-        let _ = fs::remove_dir(root.join(folder));
-    }
-    manifest.undone = true;
-    crate::config::atomic_write(&path, &serde_json::to_vec_pretty(&manifest)?, true)?;
+    let restored = span.put_back(dir, root)?;
+    write_manifest(&path, &manifest)?;
     Ok(restored)
+}
+
+/// What going back to before a turn came to.
+#[derive(Debug, PartialEq)]
+pub enum Rollback {
+    Done {
+        /// The files put back.
+        files: Vec<String>,
+        /// Checkpoints with nothing of theirs left standing.
+        undone: Vec<String>,
+        /// The checkpoint that holds what was written over, when it was more
+        /// than the agent's own edits.
+        saved: Option<String>,
+    },
+    /// Nothing was touched: these files were changed since by something other
+    /// than the file tools, and going back would lose that.
+    Changed(Vec<String>),
+}
+
+/// Go back to before the turn under `checkpoint`: every file it or a later
+/// turn changed gets what it held when that turn began, or only `file` does.
+/// Files changed since by anything else are named rather than written over,
+/// unless `force`, which keeps what they held in a checkpoint of its own.
+pub fn rollback(dir: &Path, checkpoint: &str, root: &Path, file: Option<&str>, force: bool) -> Result<Rollback> {
+    let first = manifest_path(dir, checkpoint)?;
+    let mut paths = manifests(dir);
+    paths.sort();
+    let mut span = Span::default();
+    let mut later = Vec::new();
+    for path in paths.into_iter().filter(|path| *path >= first) {
+        let mut manifest = load(&path)?;
+        if span.take(&mut manifest, file) {
+            later.push((path, manifest));
+        }
+    }
+    if span.files.is_empty() {
+        match file {
+            Some(file) => bail!("no turn since then changed {file}"),
+            None => bail!("those edits were already undone"),
+        }
+    }
+    let changed = span.changed_since(root);
+    if !changed.is_empty() && !force {
+        return Ok(Rollback::Changed(changed));
+    }
+    let journal = Journal::recording(root.to_path_buf());
+    if !changed.is_empty() {
+        for path in span.files.keys() {
+            journal.before(&root.join(path));
+        }
+    }
+    let files = span.put_back(dir, root)?;
+    let mut undone = Vec::new();
+    for (path, manifest) in &later {
+        write_manifest(path, manifest)?;
+        if manifest.is_undone() {
+            undone.extend(path.file_stem().and_then(|id| id.to_str()).map(str::to_owned));
+        }
+    }
+    let saved = match changed.is_empty() {
+        true => None,
+        false => journal.finish(dir, "Rolled back over other changes")?.map(|edits| edits.checkpoint),
+    };
+    Ok(Rollback::Done { files, undone, saved })
+}
+
+/// The files of one or more turns in a row, each with what it held before the
+/// first of them and after the last.
+#[derive(Default)]
+struct Span {
+    files: BTreeMap<String, (Side, Side)>,
+    folders: BTreeSet<String>,
+}
+
+impl Span {
+    /// Add what `manifest`'s turn still has standing, `only` one file of it
+    /// or all, and mark that as undone. Turns come oldest first. Whether
+    /// there was anything.
+    fn take(&mut self, manifest: &mut Manifest, only: Option<&str>) -> bool {
+        let mut any = false;
+        for entry in &mut manifest.files {
+            if entry.undone || manifest.undone || only.is_some_and(|only| only != entry.path) {
+                continue;
+            }
+            entry.undone = true;
+            any = true;
+            self.files
+                .entry(entry.path.clone())
+                .and_modify(|(_, after)| *after = entry.after.clone())
+                .or_insert_with(|| (entry.before.clone(), entry.after.clone()));
+        }
+        if any {
+            self.folders.extend(manifest.folders.iter().cloned());
+        }
+        any
+    }
+
+    /// The files that no longer hold what the last turn left in them.
+    fn changed_since(&self, root: &Path) -> Vec<String> {
+        let stands = |path: &str, after: &Side| {
+            let now = root.join(path);
+            match after {
+                Side::Missing => !now.exists(),
+                Side::Kept { hash } | Side::Hashed { hash } => now.exists() && hash_file(&now).as_ref() == Some(hash),
+                Side::Lost => false,
+            }
+        };
+        self.files.iter().filter(|(path, (_, after))| !stands(path, after)).map(|(path, _)| path.clone()).collect()
+    }
+
+    /// Give every file what it held before the first turn.
+    fn put_back(self, dir: &Path, root: &Path) -> Result<Vec<String>> {
+        // All of it is read before any of it is written.
+        let mut lost = Vec::new();
+        let mut contents = Vec::new();
+        for (path, (before, _)) in self.files {
+            match blob(dir, &before) {
+                Some(bytes) => contents.push((path, (before != Side::Missing).then_some(bytes))),
+                None => lost.push(path),
+            }
+        }
+        if !lost.is_empty() {
+            bail!("too large to have been kept: {}", lost.join(", "));
+        }
+        let mut restored = Vec::new();
+        for (path, bytes) in contents {
+            let now = root.join(&path);
+            match bytes {
+                None if now.exists() => {
+                    fs::remove_file(&now).with_context(|| format!("could not remove {path}"))?;
+                }
+                None => {}
+                Some(bytes) => {
+                    if let Some(parent) = now.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    crate::config::atomic_write(&now, &bytes, false)
+                        .with_context(|| format!("could not restore {path}"))?;
+                }
+            }
+            restored.push(path);
+        }
+        // The folders the turns made, deepest first, if nothing else is in them.
+        let mut folders: Vec<String> = self.folders.into_iter().collect();
+        folders.sort_by_key(|folder| std::cmp::Reverse(folder.matches('/').count()));
+        for folder in folders {
+            let _ = fs::remove_dir(root.join(folder));
+        }
+        Ok(restored)
+    }
+}
+
+/// Say in the conversation's own history that nothing is left of the edits
+/// under `checkpoints`.
+pub fn mark_undone(messages: &mut [Value], checkpoints: &[String]) {
+    for message in messages {
+        if let Some(mut edits) = TurnEdits::marked_by(message)
+            && checkpoints.contains(&edits.checkpoint)
+        {
+            edits.undone = true;
+            *message = edits.marker();
+        }
+    }
+}
+
+/// How many lines a turn added and removed across its files, as the front
+/// ends say it: `3 files +12 −4`.
+pub fn tally(files: &[FileChange]) -> String {
+    let (added, removed) =
+        files.iter().fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed));
+    let plural = if files.len() == 1 { "" } else { "s" };
+    format!("{} file{plural} +{added} −{removed}", files.len())
 }
 
 /// What the model is told when the person undoes a turn's edits, so it does
@@ -558,7 +766,7 @@ mod tests {
         let dir = root.join(".checkpoints");
         let journal = Journal::recording(root.to_path_buf());
         change(&journal);
-        let edits = journal.finish(&dir).unwrap();
+        let edits = journal.finish(&dir, "Change it").unwrap();
         (dir, edits)
     }
 
@@ -587,7 +795,9 @@ mod tests {
             .collect();
         assert_eq!(shape, [("a.txt", "modified", 2, 1), ("gone.txt", "deleted", 0, 2), ("new/b.txt", "added", 1, 0)]);
 
-        let diff = diff(&dir, &edits.checkpoint).unwrap();
+        let one = diff(&dir, &edits.checkpoint, Some("new/b.txt")).unwrap();
+        assert!(one.contains("b/new/b.txt") && !one.contains("a.txt"), "{one}");
+        let diff = diff(&dir, &edits.checkpoint, None).unwrap();
         assert!(diff.contains("--- a/a.txt\n+++ b/a.txt\n"), "{diff}");
         assert!(diff.contains("-two\n+2\n"), "{diff}");
         assert!(diff.contains("--- /dev/null\n+++ b/new/b.txt\n"), "{diff}");
@@ -616,6 +826,86 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "newer\n");
     }
 
+    /// Three turns on two files, and each way back through them.
+    fn three_turns(root: &Path) -> (PathBuf, Vec<String>) {
+        let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+        write("a.txt", "a0\n");
+        let mut ids = Vec::new();
+        let mut dir = PathBuf::new();
+        for (a, b) in [("a1\n", None), ("a2\n", Some("b2\n")), ("a3\n", None)] {
+            // Checkpoints are ordered by the millisecond.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let (kept, edits) = turn(root, |journal| {
+                journal.before(&root.join("a.txt"));
+                write("a.txt", a);
+                if let Some(b) = b {
+                    journal.before(&root.join("made/b.txt"));
+                    fs::create_dir_all(root.join("made")).unwrap();
+                    write("made/b.txt", b);
+                }
+            });
+            dir = kept;
+            ids.push(edits.unwrap().checkpoint);
+        }
+        (dir, ids)
+    }
+
+    #[test]
+    fn rolls_back_to_before_a_turn_and_takes_the_later_ones_along() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (dir, ids) = three_turns(root);
+        let listed = list(&dir);
+        assert_eq!(listed.iter().map(|one| one.id.as_str()).collect::<Vec<_>>(), [&*ids[2], &*ids[1], &*ids[0]]);
+        assert_eq!((listed[1].prompt.as_str(), tally(&listed[1].files).as_str()), ("Change it", "2 files +2 −1"));
+        assert!(listed[0].at.ends_with('Z') && listed[0].at.starts_with("20"), "{}", listed[0].at);
+
+        let went = rollback(&dir, &ids[1], root, None, false).unwrap();
+        let files = vec!["a.txt".to_owned(), "made/b.txt".to_owned()];
+        assert_eq!(went, Rollback::Done { files, undone: vec![ids[1].clone(), ids[2].clone()], saved: None });
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a1\n", "as the first turn left it");
+        assert!(!root.join("made").exists());
+        assert_eq!(list(&dir).iter().map(|one| one.undone).collect::<Vec<_>>(), [true, true, false]);
+        assert!(rollback(&dir, &ids[1], root, None, false).is_err(), "there is nothing left of it");
+
+        // What still stands goes back too, past the turns already undone.
+        rollback(&dir, &ids[0], root, None, false).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a0\n");
+    }
+
+    #[test]
+    fn rolls_back_one_file_and_leaves_the_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (dir, ids) = three_turns(root);
+        let went = rollback(&dir, &ids[1], root, Some("a.txt"), false).unwrap();
+        // The turn between also made b.txt, which still stands.
+        assert_eq!(went, Rollback::Done { files: vec!["a.txt".into()], undone: vec![ids[2].clone()], saved: None });
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a1\n");
+        assert_eq!(fs::read_to_string(root.join("made/b.txt")).unwrap(), "b2\n");
+        assert!(rollback(&dir, &ids[1], root, Some("../a.txt"), true).is_err(), "only files a turn changed");
+        assert_eq!(undo(&dir, &ids[1], root).unwrap(), ["made/b.txt"], "the rest of that turn");
+    }
+
+    #[test]
+    fn a_rollback_over_other_changes_asks_first_and_keeps_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (dir, ids) = three_turns(root);
+        fs::write(root.join("a.txt"), "mine\n").unwrap();
+        let went = rollback(&dir, &ids[0], root, None, false).unwrap();
+        assert_eq!(went, Rollback::Changed(vec!["a.txt".into()]));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "mine\n");
+        assert!(root.join("made/b.txt").exists(), "all or nothing");
+
+        let Rollback::Done { saved: Some(saved), .. } = rollback(&dir, &ids[0], root, None, true).unwrap() else {
+            panic!("what was written over is kept")
+        };
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a0\n");
+        rollback(&dir, &saved, root, None, false).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "mine\n");
+    }
+
     #[test]
     fn a_turn_that_changed_nothing_leaves_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -629,7 +919,7 @@ mod tests {
         assert!(!dir.exists());
         // And one that records nothing records nothing.
         Journal::default().before(&root.join("a.txt"));
-        assert_eq!(Journal::default().finish(&dir).unwrap(), None);
+        assert_eq!(Journal::default().finish(&dir, "").unwrap(), None);
     }
 
     #[test]

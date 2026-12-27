@@ -153,8 +153,11 @@ fn strip_descriptor_dups(lowered: &str) -> String {
             index = cursor;
             continue;
         }
-        out.push(lowered[start..start + 1].chars().next().unwrap_or(' '));
-        index = start + 1;
+        // `start` only ever lands between characters: what the run above
+        // skips is ASCII, and this steps over a whole one.
+        let Some(other) = lowered[start..].chars().next() else { break };
+        out.push(other);
+        index = start + other.len_utf8();
     }
     out
 }
@@ -638,6 +641,15 @@ async fn judged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #21: this walked the command a byte at a time and panicked on
+    /// the first character wider than one.
+    #[test]
+    fn commands_outside_ascii_are_read_whole() {
+        assert_eq!(command_verdict("grep -rn '∀ x → naïve' src 2>&1 | tail -14"), Verdict::Allow);
+        assert_eq!(command_verdict("echo 日本語 && rm -rf ünïcode"), Verdict::Deny);
+        assert_eq!(strip_descriptor_dups("écho ∀ 2>&1 | tail"), "écho ∀  | tail");
+    }
 
     #[test]
     fn ordinary_inspection_never_reaches_the_classifier() {

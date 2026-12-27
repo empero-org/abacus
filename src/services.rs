@@ -305,6 +305,11 @@ impl AgentServices {
         Ok(format!("Updated skill `{}` at {}.", args.name, path.display()))
     }
 
+    /// Whether a plugin runs something around every tool call.
+    pub fn hooks_tools(&self) -> bool {
+        ["before_tool", "after_tool"].iter().any(|event| !self.plugins.hooks(event).is_empty())
+    }
+
     pub async fn run_hooks(&self, event: &str, session_id: Option<&str>, payload: &Value) -> Result<Vec<String>> {
         let mut outputs = Vec::new();
         for (plugin, hook) in self.plugins.hooks(event) {
