@@ -8,12 +8,27 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   ABACUS_NO_ACTIVITY: "1"
 
+# Checks and builds run side by side, and nothing is published unless all of
+# them pass.
 jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  # The one platform a release is for that CI has no machine for.
+  test-intel-mac:
+    runs-on: macos-15-intel
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+
   build:
     strategy:
       matrix:
@@ -26,12 +41,15 @@ jobs:
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             binary: abacus
-          # Intel, not macos-15. macos-14 is gone, and the arm64 macos-15
-          # runner that replaced it was never assigned for v0.8.0 ("not
-          # acquired by Runner"), so the release was never published. This
-          # host cross-compiles the arm64 binary below.
+          # Both on Intel. macos-14 is gone, and the arm64 macos-15 runner that
+          # replaced it was never assigned for v0.8.0 ("not acquired by
+          # Runner"), so the release was never published. The Intel machine
+          # cross-compiles for arm64 with the same SDK.
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            binary: abacus
+          - os: macos-15-intel
+            target: aarch64-apple-darwin
             binary: abacus
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -42,20 +60,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      # No cache: a tag can only read main's, which holds no release builds,
+      # and nothing could read one that was saved here.
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Stage binary (Unix)
         if: runner.os != 'Windows'
         run: cp target/${{ matrix.target }}/release/${{ matrix.binary }} abacus-${{ matrix.target }}
-      - name: Cross-compile the arm64 macOS binary
-        # Same SDK as the host build. A separate macos-15 job is what left
-        # v0.8.0 unpublished: GitHub never gave that runner a machine.
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: |
-          rustup target add aarch64-apple-darwin
-          cargo build --locked --release --target aarch64-apple-darwin
-          cp target/aarch64-apple-darwin/release/abacus abacus-aarch64-apple-darwin
       - name: Check the glibc it needs (Linux)
         if: runner.os == 'Linux'
         # The newest glibc version the binary cannot start without (a weak
@@ -73,19 +83,15 @@ jobs:
         run: Copy-Item target/${{ matrix.target }}/release/${{ matrix.binary }} abacus-${{ matrix.target }}.exe
       - uses: actions/upload-artifact@v4
         with:
-          # Exact, not a glob: the macOS job also stages the arm64 binary,
-          # and `abacus-x86_64-apple-darwin*` would swallow it.
           name: abacus-${{ matrix.target }}${{ runner.os == 'Windows' && '.exe' || '' }}
           path: abacus-${{ matrix.target }}${{ runner.os == 'Windows' && '.exe' || '' }}
-      - uses: actions/upload-artifact@v4
-        if: matrix.target == 'x86_64-apple-darwin'
-        with:
-          name: abacus-aarch64-apple-darwin
-          path: abacus-aarch64-apple-darwin
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [check, test-intel-mac, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
