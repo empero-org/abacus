@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.8.6 — 2026-12-27
+
+A polish release: a turn can no longer hang, Stop means stop, and every edit can
+be taken back.
+
+- **No more stuck turns.** A shell command containing certain non-English text
+  could crash the check that runs before it, and the session then sat at
+  "working" until it was closed. That is fixed, and a crash anywhere in a turn now
+  ends the turn with an error and gives you the prompt back.
+- **Stop stops at once.** Stopping while a command runs ends the command with the
+  turn, in the terminal and in Abacus Desktop. What it had printed is lost, and
+  the agent is told it was interrupted.
+- **Checkpoints and `/rollback`.** `/checkpoints` lists what each turn changed.
+  `/rollback` puts everything, or one file, back to before any turn. Files that
+  something else changed since are left alone unless you add `--force`, and then
+  what was there is kept as a checkpoint too.
+- **Goal audit** (off by default). Before a goal counts as complete, a read-only
+  agent that did not do the work checks it against your files and sends back what
+  is missing. Turn it on in `/config` → Agent; the `audit` role picks its model.
+- **Faster reading.** Files and searches the model asks for together are read
+  side by side, up to eight at a time.
+- **A calmer terminal.** While Abacus waits for the model, only the spinner is
+  drawn again, not the whole screen.
+- A command you stopped still reads as stopped when the session is opened again.
+- App server: `checkpoints/list`, `checkpoints/rollback`, `turn/undone`, and the
+  `checkpoints` and `goalAudit` capabilities.
+- The README is new, and the reference moved to `docs/`.
+- Releases build faster: checks and builds for each platform run
+  side by side, and still all have to pass.
+
+Thanks to @Moseyuh333, whose pull requests the checkpoints, the parallel reads and
+the spinner grew from, and to @xLagerFeuer, who suggested goal audit.
+
+## 0.8.5 — 2026-12-01
+
+- **Inline code completion for front ends.** `code/complete` in the app server
+  completes code with a fast model.
+- **Turns survive a crash.** The session is saved after every completed step, not
+  only at the end of a turn, and an interrupted turn keeps what it had done.
+- **`/config` in five tabs:** Model, Providers, Agent, Search and General, with the
+  rarer settings folded under Advanced. The app server can change all of them.
+
 ## 0.8.2 — 2026-11-30
 
 Model-first configuration and a unified `/model` picker replace the old
