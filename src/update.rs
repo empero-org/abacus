@@ -43,8 +43,16 @@ pub struct Available {
 impl Available {
     /// The one line the user sees.
     pub fn message(&self) -> String {
+        self.message_for(running_in_nix_store())
+    }
+
+    fn message_for(&self, nix_store: bool) -> String {
         // Kept short enough to sit on one line of the transcript.
-        format!("Abacus {} is available (you are on {}) — run `abacus update`", self.version, self.current)
+        if nix_store {
+            format!("Abacus {} is available (you are on {}) — update it with Nix", self.version, self.current)
+        } else {
+            format!("Abacus {} is available (you are on {}) — run `abacus update`", self.version, self.current)
+        }
     }
 }
 
@@ -136,17 +144,24 @@ async fn newest_tag(tags_url: &str) -> Result<String> {
 /// (or installs it, with `desktop`). `check` only reports.
 pub async fn run(desktop: bool, check: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
+    let nix_store = running_in_nix_store();
     if check {
         let latest = newest_available().await?;
         if is_newer(&latest, current) {
-            println!(
-                "Abacus {} is available (you are on {current}). Run `abacus update`.",
-                latest.trim_start_matches('v')
-            );
+            let version = latest.trim_start_matches('v');
+            if nix_store {
+                println!("Abacus {version} is available (you are on {current}). Update it with Nix.");
+            } else {
+                println!("Abacus {version} is available (you are on {current}). Run `abacus update`.");
+            }
         } else {
             println!("Abacus {current} is the newest release.");
         }
         return Ok(());
+    }
+
+    if nix_store {
+        bail!("Abacus is installed in the Nix store; update it with Nix instead.");
     }
 
     let windows = cfg!(windows);
@@ -237,21 +252,39 @@ async fn fetch_installer(url: &str) -> Result<String> {
         .with_context(|| format!("read {url}"))
 }
 
-/// The directory of the running binary, when an update should land there.
-fn install_dir() -> Option<PathBuf> {
+/// The directory of the running binary, after resolving symlinks on Unix.
+fn executable_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     // Through a symlink to the real file. Not on Windows, where this gives a
     // `\\?\` path the installer would have to unpick.
     #[cfg(not(windows))]
     let exe = exe.canonicalize().ok()?;
-    let directory = exe.parent()?.to_path_buf();
+    exe.parent().map(Path::to_path_buf)
+}
+
+/// The directory of the running binary, when an update should land there.
+fn install_dir() -> Option<PathBuf> {
+    let directory = executable_dir()?;
     (!managed_elsewhere(&directory)).then_some(directory)
 }
 
-/// A binary cargo installed or built: `cargo install` owns `~/.cargo/bin`, and
-/// a `target/` directory is a build tree.
+/// A binary cargo installed or built, or one living in the read-only Nix
+/// store: `cargo install` owns `~/.cargo/bin`, and a `target/` directory is a
+/// build tree.
 fn managed_elsewhere(directory: &Path) -> bool {
-    directory.ends_with(".cargo/bin") || directory.components().any(|component| component.as_os_str() == "target")
+    directory.ends_with(".cargo/bin")
+        || directory.components().any(|component| component.as_os_str() == "target")
+        || in_nix_store(directory)
+}
+
+/// A binary installed into the read-only Nix store.
+fn in_nix_store(directory: &Path) -> bool {
+    directory.starts_with("/nix/store")
+}
+
+/// Whether the running binary lives in the read-only Nix store.
+fn running_in_nix_store() -> bool {
+    executable_dir().is_some_and(|directory| in_nix_store(&directory))
 }
 
 /// `v1.2.3`, `1.2.3`, `abacus-1.2.3` — anything with three dotted numbers in
@@ -350,8 +383,22 @@ mod tests {
     }
 
     #[test]
+    fn nix_store_binaries_are_recognised() {
+        let store_bin = Path::new("/nix/store/00000000000000000000000000000000-abacus-0.8.6/bin");
+        assert!(in_nix_store(store_bin));
+        assert!(managed_elsewhere(store_bin));
+        assert!(!in_nix_store(Path::new("/nix/storefront/bin")));
+        assert!(!in_nix_store(Path::new("/usr/local/bin")));
+    }
+
+    #[test]
     fn the_message_names_both_versions() {
-        let message = Available { version: "v0.7.0".into(), current: "0.6.0".into() }.message();
-        assert!(message.contains("v0.7.0") && message.contains("0.6.0"), "{message}");
+        let available = Available { version: "v0.7.0".into(), current: "0.6.0".into() };
+        let standard = available.message_for(false);
+        assert!(standard.contains("v0.7.0") && standard.contains("0.6.0") && standard.contains("abacus update"));
+        let nix = available.message_for(true);
+        assert!(
+            nix.contains("v0.7.0") && nix.contains("0.6.0") && nix.contains("Nix") && !nix.contains("abacus update")
+        );
     }
 }

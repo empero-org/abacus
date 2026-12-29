@@ -76,6 +76,18 @@ cargo install --path .
 
 </details>
 
+<details>
+<summary>Install with Nix</summary>
+
+Run directly without installing (Linux and Apple silicon), or add to your profile:
+
+```sh
+nix run github:empero-org/abacus
+nix profile install github:empero-org/abacus
+```
+
+</details>
+
 ## Your first five minutes
 
 ```sh
