@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -89,7 +89,8 @@ pub struct SessionRecord {
     pub trace_sha256: String,
     /// The local copy at that moment: the canonical document hash without
     /// [`VOLATILE_FIELDS`] (raw file bytes would call every resume a change),
-    /// and the trace file's hash. These decide "changed here".
+    /// and the hash of the part of the trace that sync works with
+    /// ([`trace_sha256`]). These decide "changed here".
     #[serde(default)]
     pub local_sha256: String,
     #[serde(default)]
@@ -130,7 +131,7 @@ pub struct Rejected {
     pub local_trace_sha256: String,
     pub reason: String,
     /// Whether the upload already carried no more trace than
-    /// `TRACE_UPLOAD_LIMIT`. A size refusal from before that limit is tried
+    /// [`TRACE_LIMIT`]. A size refusal from before that limit is tried
     /// once more, cut to it.
     #[serde(default)]
     pub capped: bool,
@@ -502,25 +503,69 @@ fn python_float(value: f64) -> String {
     }
 }
 
-/// SHA-256 of a file streamed from disk; a missing file hashes as empty,
-/// matching the empty trace a session has before its first model call.
-pub fn file_sha256(path: &Path) -> Result<String> {
-    let mut hasher = Sha256::new();
-    match std::fs::File::open(path) {
-        Ok(mut file) => {
-            let mut buffer = vec![0_u8; 64 * 1024];
-            loop {
-                let read = file.read(&mut buffer).with_context(|| format!("could not read {}", path.display()))?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..read]);
-            }
+/// How much of a trace sync works with: its newest whole lines that fit in
+/// this many bytes. The server takes a trace of up to 100 MiB in a request of
+/// up to 150 MB, a proxy in front of it may take less, and base64 makes the
+/// trace a third larger on the way. A longer trace stays whole on this device;
+/// only this part of it is read, compared and uploaded, because all of it can
+/// be more than fits in memory.
+const TRACE_LIMIT: u64 = if cfg!(test) { 256 * 1024 } else { 64 * 1024 * 1024 };
+
+/// Move `trace` to its newest whole lines that fit in `limit` bytes, and
+/// return their length.
+fn seek_to_newest(trace: &mut (impl Read + Seek), limit: u64) -> std::io::Result<u64> {
+    let length = trace.seek(SeekFrom::End(0))?;
+    let start = match length.checked_sub(limit) {
+        None | Some(0) => 0,
+        // From one byte early: a cut right after a newline keeps the line that
+        // starts there, any other drops the line it falls in.
+        Some(cut) => {
+            trace.seek(SeekFrom::Start(cut - 1))?;
+            cut - 1 + BufReader::new(trace.by_ref().take(limit + 1)).skip_until(b'\n')? as u64
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("could not open {}", path.display())),
+    };
+    trace.seek(SeekFrom::Start(start))?;
+    Ok(length - start)
+}
+
+/// SHA-256 of the part of `trace` that sync works with (see [`TRACE_LIMIT`]).
+pub fn newest_sha256(mut trace: impl Read + Seek) -> std::io::Result<String> {
+    let mut newest = seek_to_newest(&mut trace, TRACE_LIMIT).map(|length| trace.take(length))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = newest.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(format!("{:x}", hasher.finalize()));
+        }
+        hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// [`newest_sha256`] of a trace file, streamed from disk; a missing file
+/// hashes as empty, matching the empty trace a session has before its first
+/// model call.
+pub fn trace_sha256(path: &Path) -> Result<String> {
+    match std::fs::File::open(path) {
+        Ok(file) => newest_sha256(file).with_context(|| format!("could not read {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(sha256_hex(b"")),
+        Err(error) => Err(error).with_context(|| format!("could not open {}", path.display())),
+    }
+}
+
+/// The part of a trace file that sync works with (see [`TRACE_LIMIT`]). A
+/// missing file is an empty trace.
+pub fn read_trace(path: &Path) -> Result<Vec<u8>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("could not open {}", path.display())),
+    };
+    let mut newest = Vec::new();
+    seek_to_newest(&mut file, TRACE_LIMIT)
+        .and_then(|length| file.take(length).read_to_end(&mut newest))
+        .with_context(|| format!("could not read {}", path.display()))?;
+    Ok(newest)
 }
 
 /// A session file on this device.
@@ -581,7 +626,7 @@ impl Snapshot {
         let fingerprint = Fingerprint::take(&entry.path, &entry.trace);
         let content = std::fs::read(&entry.path).with_context(|| format!("could not read {}", entry.path.display()))?;
         let document: Value = serde_json::from_slice(&content).context("invalid session file")?;
-        let hashes = Hashes::of(&document, file_sha256(&entry.trace)?);
+        let hashes = Hashes::of(&document, trace_sha256(&entry.trace)?);
         Ok(Self { document, hashes, fingerprint })
     }
 }
@@ -631,6 +676,43 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_long_trace_is_cut_to_its_newest_whole_lines() {
+        let trace = b"{\"a\":1}\n{\"b\":22}\n{\"c\":333}\n";
+        let newest = |limit| {
+            let mut trace = std::io::Cursor::new(trace);
+            let length = seek_to_newest(&mut trace, limit).unwrap();
+            let mut newest = String::new();
+            trace.read_to_string(&mut newest).unwrap();
+            assert_eq!(newest.len() as u64, length);
+            newest
+        };
+        assert_eq!(newest(100).as_bytes(), trace);
+        assert_eq!(newest(27).as_bytes(), trace);
+        // A cut inside a line drops that line; one at a line's start keeps it.
+        assert_eq!(newest(12), "{\"c\":333}\n");
+        assert_eq!(newest(19), "{\"b\":22}\n{\"c\":333}\n");
+        assert_eq!(newest(5), "");
+    }
+
+    /// What is hashed is what is uploaded, for a trace of any length.
+    #[test]
+    fn only_the_newest_part_of_a_long_trace_is_hashed_and_read() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        assert_eq!(read_trace(&path).unwrap(), b"");
+        assert_eq!(trace_sha256(&path).unwrap(), sha256_hex(b""));
+        for lines in [1, 9_000] {
+            let whole: String =
+                (0..lines).map(|line| format!("{{\"line\":{line},\"pad\":\"{line:040}\"}}\n")).collect();
+            std::fs::write(&path, &whole).unwrap();
+            let newest = read_trace(&path).unwrap();
+            assert!(!newest.is_empty() && newest.len() as u64 <= TRACE_LIMIT && whole.as_bytes().ends_with(&newest));
+            assert_eq!(newest.len() == whole.len(), lines == 1);
+            assert_eq!(trace_sha256(&path).unwrap(), sha256_hex(&newest));
+        }
+    }
 
     /// Generated with CPython 3.13:
     /// `json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))`.

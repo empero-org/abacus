@@ -27,7 +27,7 @@ use crate::config::{AbacusPaths, atomic_write};
 use crate::session::{Session, SessionStore};
 use crate::sync_state::{
     Fingerprint, Hashes, Local, LocalEntry, Rejected, SessionRecord, Snapshot, SyncState, content_sha256, inspect,
-    is_placeholder_document, local_sessions, sha256_hex, trace_path,
+    is_placeholder_document, local_sessions, newest_sha256, read_trace, sha256_hex, trace_path,
 };
 
 /// Changes requested per page of the feed.
@@ -240,8 +240,6 @@ fn short(id: &Uuid) -> String {
 pub(crate) struct Engine<'a, R: Remote> {
     remote: &'a R,
     paths: &'a AbacusPaths,
-    /// The most trace one upload carries (see [`TRACE_UPLOAD_LIMIT`]).
-    trace_limit: usize,
     pub state: SyncState,
     pub outcome: SyncOutcome,
     /// `--force`: pulls replace local copies without forking, pushes replace
@@ -262,7 +260,6 @@ impl<'a, R: Remote> Engine<'a, R> {
         Self {
             remote,
             paths,
-            trace_limit: TRACE_UPLOAD_LIMIT,
             state,
             outcome: SyncOutcome::default(),
             force: false,
@@ -444,7 +441,7 @@ impl<'a, R: Remote> Engine<'a, R> {
         };
         match inspect_off(entry, record.clone()).await {
             // The server's trace is still the one this copy last synced: keep
-            // the local one, which may be longer (see `trace_for_upload`).
+            // the local one, which may be longer (see `read_trace`).
             Ok(Local::Clean(_)) => Some(record.map(|record| match &item.meta {
                 Some(meta) if !record.trace_sha256.is_empty() && meta.trace_sha256 == record.trace_sha256 => {
                     meta.trace_sha256.clone()
@@ -572,8 +569,8 @@ impl<'a, R: Remote> Engine<'a, R> {
             off_runtime(move || write_revision(&paths, &revision, &document, trace.as_deref(), existing.as_ref()))
                 .await?;
         // A trace not fetched is the one kept here. That is the server's,
-        // unless this device sent the server only the newest part of a longer
-        // one (see `trace_for_upload`): then it is the hash recorded for it.
+        // or a longer one whose newest part the server has (see `read_trace`),
+        // and either way it hashes to what was recorded for it.
         if !fetched
             && let Some(record) = self.state.record(&written.entry.id)
             && record.trace_sha256 == meta.trace_sha256
@@ -730,7 +727,7 @@ impl<'a, R: Remote> Engine<'a, R> {
         uploads: Vec<(LocalEntry, UploadPlan)>,
         index: &mut HashMap<Uuid, LocalEntry>,
     ) -> Result<bool, SyncError> {
-        let (remote, force, trace_limit) = (self.remote, self.force, self.trace_limit);
+        let (remote, force) = (self.remote, self.force);
         let offline = AtomicBool::new(false);
         let offline = &offline;
         let mut results = stream::iter(uploads)
@@ -738,7 +735,7 @@ impl<'a, R: Remote> Engine<'a, R> {
                 if offline.load(Ordering::Relaxed) {
                     return Upload::skipped(entry);
                 }
-                let upload = upload(remote, entry, plan, force, trace_limit).await;
+                let upload = upload(remote, entry, plan, force).await;
                 if matches!(upload.result, Err(UploadError::Remote(SyncError::Transient(_)))) {
                     // Offline: stop starting uploads that would wait out the
                     // same timeout one after another.
@@ -951,51 +948,19 @@ enum UploadError {
     Remote(SyncError),
 }
 
-/// The most of a trace one upload carries. The server takes a trace of up to
-/// 100 MiB in a request of up to 150 MB, a proxy in front of it may take
-/// less, and base64 makes the trace a third larger on the way. A longer trace
-/// goes up as its newest whole lines, and stays whole on this device: a
-/// session whose trace outgrew the limit used to be refused outright, so the
-/// session itself never reached the other devices.
-pub(crate) const TRACE_UPLOAD_LIMIT: usize = 64 * 1024 * 1024;
-
-/// What of `trace` an upload carries: all of it, or its newest whole lines
-/// that fit in `limit` bytes.
-fn trace_for_upload(trace: &[u8], limit: usize) -> &[u8] {
-    if trace.len() <= limit {
-        return trace;
-    }
-    let start = trace.len() - limit;
-    if start > 0 && trace[start - 1] == b'\n' {
-        return &trace[start..];
-    }
-    match trace[start..].iter().position(|&byte| byte == b'\n') {
-        Some(newline) => &trace[start + newline + 1..],
-        None => &[],
-    }
-}
-
-/// Read a session and its trace as they are now and upload exactly that, the
-/// trace cut to `trace_limit`. The result carries the local hashes, which are
-/// what "changed here" is measured against; the server is sent the hashes of
-/// what it was sent.
-async fn upload<R: Remote>(remote: &R, entry: LocalEntry, plan: UploadPlan, force: bool, trace_limit: usize) -> Upload {
+/// Read a session and its trace as they are now and upload exactly that. The
+/// result carries the local hashes, which are what "changed here" is measured
+/// against.
+async fn upload<R: Remote>(remote: &R, entry: LocalEntry, plan: UploadPlan, force: bool) -> Upload {
     let source = entry.clone();
     let read = off_runtime(move || {
         let fingerprint = Fingerprint::take(&source.path, &source.trace);
-        let (document, mut trace) = read_for_upload(&source)?;
+        let (document, trace) = read_for_upload(&source)?;
         let hashes = Hashes::of(&document, sha256_hex(&trace));
-        let sent = trace_for_upload(&trace, trace_limit);
-        let sent_hashes = if sent.len() == trace.len() {
-            hashes.clone()
-        } else {
-            trace = sent.to_vec();
-            Hashes::of(&document, sha256_hex(&trace))
-        };
-        Ok((fingerprint, document, trace, hashes, sent_hashes))
+        Ok((fingerprint, document, trace, hashes))
     })
     .await;
-    let (fingerprint, document, trace, hashes, sent_hashes) = match read {
+    let (fingerprint, document, trace, hashes) = match read {
         Ok(read) => read,
         Err(error) => {
             let mut upload = Upload::skipped(entry);
@@ -1008,7 +973,7 @@ async fn upload<R: Remote>(remote: &R, entry: LocalEntry, plan: UploadPlan, forc
         return Upload { entry, title, hashes, fingerprint, result: Err(UploadError::Skipped) };
     }
     let id = entry.id.to_string();
-    let mut result = remote.put(&id, &document, &trace, &sent_hashes, plan.precondition).await;
+    let mut result = remote.put(&id, &document, &trace, &hashes, plan.precondition).await;
     match &result {
         // The server moved on without the content moving (a remote toggle, a
         // re-upload of the same revision): nothing of theirs would be lost.
@@ -1018,14 +983,14 @@ async fn upload<R: Remote>(remote: &R, entry: LocalEntry, plan: UploadPlan, forc
                 && current.session_sha256 == plan.known_session
                 && current.trace_sha256 == plan.known_trace =>
         {
-            result = remote.put(&id, &document, &trace, &sent_hashes, Precondition::Revision(current.revision)).await;
+            result = remote.put(&id, &document, &trace, &hashes, Precondition::Revision(current.revision)).await;
         }
         Err(SyncError::Conflict(Some(current))) if force => {
-            result = remote.put(&id, &document, &trace, &sent_hashes, Precondition::Revision(current.revision)).await;
+            result = remote.put(&id, &document, &trace, &hashes, Precondition::Revision(current.revision)).await;
         }
         // The record names a revision the server does not have at all.
         Err(SyncError::Conflict(None)) if plan.precondition != Precondition::Create => {
-            result = remote.put(&id, &document, &trace, &sent_hashes, Precondition::Create).await;
+            result = remote.put(&id, &document, &trace, &hashes, Precondition::Create).await;
         }
         _ => {}
     }
@@ -1040,12 +1005,7 @@ fn read_for_upload(entry: &LocalEntry) -> Result<(Value, Vec<u8>)> {
     if document["id"].as_str() != Some(entry.id.to_string().as_str()) {
         bail!("session file {} names a different id", entry.path.display());
     }
-    let trace = match std::fs::read(&entry.trace) {
-        Ok(trace) => trace,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).with_context(|| format!("could not read {}", entry.trace.display())),
-    };
-    Ok((document, trace))
+    Ok((document, read_trace(&entry.trace)?))
 }
 
 /// Write a server revision to disk and record it as synced. The trace goes
@@ -1095,7 +1055,10 @@ fn write_revision(
     {
         let _ = std::fs::remove_file(&existing.path);
     }
-    let trace_sha = trace.map(sha256_hex).unwrap_or_else(|| meta.trace_sha256.clone());
+    let trace_sha = match trace {
+        Some(trace) => newest_sha256(std::io::Cursor::new(trace)).context("could not hash the trace")?,
+        None => meta.trace_sha256.clone(),
+    };
     let hashes = Hashes::of(document, trace_sha);
     let fingerprint = Fingerprint::take(&target, &trace_target);
     Ok(Written { entry: LocalEntry { id: session.id, path: target, trace: trace_target }, hashes, fingerprint })
@@ -1109,7 +1072,7 @@ async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send 
     tokio::task::spawn_blocking(work).await.context("sync work stopped")?
 }
 
-/// [`inspect`] off the runtime: a changed session is read and hashed whole.
+/// [`inspect`] off the runtime: a changed session is read and hashed.
 async fn inspect_off(entry: LocalEntry, record: Option<SessionRecord>) -> Result<Local> {
     off_runtime(move || inspect(&entry, record.as_ref())).await
 }
@@ -1426,14 +1389,6 @@ pub(crate) mod tests {
             let mut engine = Engine::new(server, &self.paths, self.state());
             engine.page_size = page_size;
             let result = engine.pull(false).await;
-            engine.finish(result).unwrap()
-        }
-
-        /// A push whose uploads carry at most `limit` bytes of trace.
-        async fn push_capped(&self, server: &FakeServer, limit: usize) -> SyncOutcome {
-            let mut engine = Engine::new(server, &self.paths, self.state()).manual(false);
-            engine.trace_limit = limit;
-            let result = engine.push(None).await;
             engine.finish(result).unwrap()
         }
 
@@ -1857,16 +1812,6 @@ pub(crate) mod tests {
         assert_eq!(server.calls("put"), 0);
     }
 
-    #[test]
-    fn a_trace_too_large_to_send_is_cut_to_its_newest_whole_lines() {
-        let trace = b"{\"a\":1}\n{\"b\":22}\n{\"c\":333}\n";
-        assert_eq!(trace_for_upload(trace, 100), &trace[..]);
-        // A cut inside a line drops that line; one at a line's start keeps it.
-        assert_eq!(trace_for_upload(trace, 12), b"{\"c\":333}\n");
-        assert_eq!(trace_for_upload(trace, 19), b"{\"b\":22}\n{\"c\":333}\n");
-        assert_eq!(trace_for_upload(trace, 5), b"");
-    }
-
     /// A session whose trace grew past what one upload carries used to be
     /// refused whole (413), so the session itself never reached the other
     /// devices. Now the server gets the newest whole lines of the trace, this
@@ -1876,13 +1821,13 @@ pub(crate) mod tests {
     async fn a_session_with_a_trace_too_large_to_send_still_syncs() {
         let server = FakeServer::default();
         let (laptop, desktop) = (Device::new(), Device::new());
-        let session = laptop.session(&["one", "two", "three"]);
-        let full = std::fs::read(trace_path(&laptop.paths, &session.id)).unwrap();
-        let limit = full.len() - 5;
-        assert_eq!(laptop.push_capped(&server, limit).await.pushed, 1);
+        let session = laptop.session(&["one"]);
+        let full = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1_000)).repeat(400).into_bytes();
+        std::fs::write(trace_path(&laptop.paths, &session.id), &full).unwrap();
+        assert_eq!(laptop.push(&server, false).await.pushed, 1);
         let sent = server.stored_trace(&session.id);
-        assert!(!sent.is_empty() && sent.len() <= limit && full.ends_with(&sent), "{}", String::from_utf8_lossy(&sent));
-        assert_eq!(laptop.push_capped(&server, limit).await.pushed, 0, "a cut trace is not a change");
+        assert!(!sent.is_empty() && sent.len() < full.len() && full.ends_with(&sent), "sent {} bytes", sent.len());
+        assert_eq!(laptop.push(&server, false).await.pushed, 0, "a cut trace is not a change");
 
         assert_eq!(desktop.pull(&server, 10).await.pulled, 1);
         assert_eq!(std::fs::read(trace_path(&desktop.paths, &session.id)).unwrap(), sent);
@@ -1896,7 +1841,7 @@ pub(crate) mod tests {
         assert_eq!(laptop.pull(&server, 10).await.pulled, 1);
         assert_eq!(laptop.load(&session.id).unwrap().title, "Renamed elsewhere");
         assert_eq!(std::fs::read(trace_path(&laptop.paths, &session.id)).unwrap(), full);
-        assert_eq!(laptop.push_capped(&server, limit).await.pushed, 0, "still nothing changed here");
+        assert_eq!(laptop.push(&server, false).await.pushed, 0, "still nothing changed here");
     }
 
     /// A session refused as too large before traces were cut gets one more try.

@@ -32,12 +32,12 @@
 //! `[trace] enabled = false` or the `/config` row turns them off.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Schema version, so a later reader can tell what it is looking at. Version 2
@@ -112,7 +112,8 @@ pub struct TraceWriter {
 struct Inner {
     file: File,
     path: PathBuf,
-    step: u64,
+    /// The last record's number, once something has asked for it.
+    step: Option<u64>,
     /// Set once a write fails, so a broken trace reports once and then stops
     /// trying rather than failing on every call.
     broken: bool,
@@ -125,15 +126,11 @@ impl TraceWriter {
         let path = directory.join(format!("{session}.jsonl"));
         let file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        // Resuming a session continues its trace, so numbering picks up where
-        // the file left off instead of restarting and colliding.
-        let step = std::fs::read_to_string(&path)
-            .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count() as u64)
-            .unwrap_or(0);
-        Ok(Self { inner: Arc::new(Mutex::new(Inner { file, path, step, broken: false })) })
+        Ok(Self { inner: Arc::new(Mutex::new(Inner { file, path, step: None, broken: false })) })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -142,7 +139,7 @@ impl TraceWriter {
 
     /// Records written so far, for the diagnostics panel.
     pub fn steps(&self) -> u64 {
-        self.lock().step
+        self.lock().last_step()
     }
 
     /// Append one model call. Returns the error only the first time, so a
@@ -152,14 +149,15 @@ impl TraceWriter {
         if inner.broken {
             return Ok(());
         }
-        inner.step += 1;
+        let step = inner.last_step() + 1;
+        inner.step = Some(step);
         let record = Record {
             version: TRACE_VERSION,
             timestamp: chrono::Utc::now().to_rfc3339(),
             session: sample.session,
             model: sample.model,
             source: "live",
-            step: inner.step,
+            step,
             mode: sample.mode,
             messages: sample.messages,
             tools: sample
@@ -201,6 +199,56 @@ impl TraceWriter {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+impl Inner {
+    /// The number of the last record. Resuming a session continues its trace,
+    /// so numbering picks up where the file left off instead of restarting and
+    /// colliding. Looked up on first use, because the terminal opens the trace
+    /// on the thread that draws the screen.
+    fn last_step(&mut self) -> u64 {
+        *self.step.get_or_insert_with(|| last_step(&mut self.file).unwrap_or(0))
+    }
+}
+
+/// The number of the last whole record in `trace`, read from its end: every
+/// record repeats the conversation so far, so a long session's trace runs to
+/// gigabytes. A last line cut short by a crash is passed over.
+fn last_step(trace: &mut (impl Read + Seek)) -> std::io::Result<u64> {
+    #[derive(Deserialize)]
+    struct Numbered {
+        step: u64,
+    }
+
+    let mut end = trace.seek(SeekFrom::End(0))?;
+    while end > 0 {
+        let start = line_start(trace, end)?;
+        trace.seek(SeekFrom::Start(start))?;
+        let line = BufReader::new(trace.by_ref().take(end - start));
+        if let Ok(record) = serde_json::from_reader::<_, Numbered>(line) {
+            return Ok(record.step);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// Where the line ending at `end` begins.
+fn line_start(trace: &mut (impl Read + Seek), end: u64) -> std::io::Result<u64> {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    // The line's own newline is not the one to look for.
+    let mut before = end - 1;
+    while before > 0 {
+        let size = before.min(buffer.len() as u64);
+        before -= size;
+        let block = &mut buffer[..size as usize];
+        trace.seek(SeekFrom::Start(before))?;
+        trace.read_exact(block)?;
+        if let Some(newline) = block.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(before + newline as u64 + 1);
+        }
+    }
+    Ok(0)
 }
 
 /// Rebuild trace records from a saved session transcript.
@@ -713,6 +761,49 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["step"].as_u64().unwrap())
             .collect();
         assert_eq!(steps, vec![1, 2]);
+    }
+
+    /// Counts what is read from a trace.
+    struct Counted<T> {
+        trace: T,
+        read: usize,
+    }
+
+    impl<T: Read> Read for Counted<T> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.trace.read(buffer)?;
+            self.read += read;
+            Ok(read)
+        }
+    }
+
+    impl<T: Seek> Seek for Counted<T> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.trace.seek(to)
+        }
+    }
+
+    /// Continuing a trace used to read all of it into memory, which for a long
+    /// session was gigabytes: the first message after a resume could take the
+    /// whole computer down.
+    #[test]
+    fn a_long_trace_is_continued_from_its_last_record() {
+        let record = |step: u64| {
+            let messages = [json!({"role": "user", "content": "x".repeat(100_000)})];
+            format!("{}\n", json!({"messages": messages, "step": step}))
+        };
+        let long: String = (1..=80).map(record).collect();
+        let mut trace = Counted { trace: std::io::Cursor::new(&long), read: 0 };
+        assert_eq!(last_step(&mut trace).unwrap(), 80);
+        assert!(trace.read < 500_000, "read {} of {} bytes", trace.read, long.len());
+
+        // Cut short by a crash, padded with blank lines, or empty.
+        let last = |text: &str| last_step(&mut std::io::Cursor::new(text)).unwrap();
+        assert_eq!(last(&format!("{}{}", record(7), &record(8)[..60_000])), 7);
+        assert_eq!(last(&format!("{}\n\n", record(7))), 7);
+        assert_eq!(last(record(7).trim_end()), 7);
+        assert_eq!(last("not a trace\n"), 0);
+        assert_eq!(last(""), 0);
     }
 
     /// Empty optional fields are omitted so a plain text turn does not carry
