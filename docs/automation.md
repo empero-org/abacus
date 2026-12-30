@@ -54,6 +54,9 @@ it cannot decide on is not run. Create a job with `--yolo` to run everything.
 service. `run`, `logs`, `enable`, `disable`
 and `remove` take a job ID.
 
+With Nix, install Abacus in a profile before `abacus cron install`: the service
+then follows upgrades.
+
 ## App server for GUIs
 
 `abacus app-server` serves one session over JSON-RPC on stdin and stdout, so a

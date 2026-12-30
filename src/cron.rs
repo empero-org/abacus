@@ -16,6 +16,7 @@ use tokio::{process::Command, time::sleep};
 use uuid::Uuid;
 
 use crate::config::{AbacusPaths, CronCommand, atomic_write};
+use crate::update::in_nix_store;
 
 const STORE_VERSION: u32 = 1;
 const MAX_LOG_BYTES: u64 = 1_000_000;
@@ -297,7 +298,16 @@ pub async fn handle(action: CronCommand, paths: &AbacusPaths, default_workspace:
             }
         }
         CronCommand::Daemon { once, poll_seconds } => run_daemon(&store, once, poll_seconds).await?,
-        CronCommand::Install => install_service(paths)?,
+        CronCommand::Install => {
+            let executable = program()?;
+            install_service(paths, &executable)?;
+            if in_nix_store(&executable) {
+                println!(
+                    "This abacus is not installed in a Nix profile, so the service stops working once Nix cleans up {}. Install it, for example with `nix profile install`, and run `abacus cron install` again.",
+                    executable.display()
+                );
+            }
+        }
         CronCommand::Uninstall => uninstall_service(paths)?,
     }
     Ok(())
@@ -329,8 +339,50 @@ async fn run_daemon(store: &CronStore, once: bool, poll_seconds: u64) -> Result<
     }
 }
 
+/// The program scheduled work starts, by a path that still works after an
+/// upgrade.
+fn program() -> Result<PathBuf> {
+    let current = std::env::current_exe().context("could not locate the Abacus executable")?;
+    let started_as = std::env::args_os().next().map(PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = std::env::split_paths(&path).map(|directory| directory.join("abacus"));
+    Ok(lasting_path(replaced_in_place(current), started_as, on_path, in_nix_store))
+}
+
+/// Linux adds ` (deleted)` to the path of a running program whose file was
+/// replaced, as `abacus update` does under a running daemon. The new one is at
+/// the path without it.
+fn replaced_in_place(current: PathBuf) -> PathBuf {
+    match current.to_str().and_then(|path| path.strip_suffix(" (deleted)")) {
+        Some(path) if !current.exists() => PathBuf::from(path),
+        _ => current,
+    }
+}
+
+/// `current`, unless it is in the Nix store. A path there names one version and
+/// is gone once that version is cleaned up; a profile's link to it is moved by
+/// every upgrade. So it is the link this process was `started_as`, wherever that
+/// leads by now, or else one `on_path` that leads to `current`.
+fn lasting_path(
+    current: PathBuf,
+    started_as: Option<PathBuf>,
+    mut on_path: impl Iterator<Item = PathBuf>,
+    in_store: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if !in_store(&current) {
+        return current;
+    }
+    let follow = |link: &Path| {
+        if link.is_absolute() && !in_store(link) { link.canonicalize().ok() } else { None }
+    };
+    started_as
+        .filter(|link| follow(link).is_some_and(|program| in_store(&program)))
+        .or_else(|| on_path.find(|link| follow(link).is_some_and(|program| program == current)))
+        .unwrap_or(current)
+}
+
 async fn run_job(job: &CronJob, store: &CronStore) -> Result<bool> {
-    let executable = std::env::current_exe().context("could not locate the Abacus executable")?;
+    let executable = program()?;
     let started = Utc::now();
     let mut command = Command::new(executable);
     command
@@ -500,12 +552,12 @@ fn process_alive(_pid: u32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn install_service(paths: &AbacusPaths) -> Result<()> {
+fn install_service(paths: &AbacusPaths, executable: &Path) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is unavailable")?;
     let directory = home.join("Library/LaunchAgents");
     fs::create_dir_all(&directory)?;
     let path = directory.join("com.abacus.agent.plist");
-    let executable = xml_escape(&std::env::current_exe()?.to_string_lossy());
+    let executable = xml_escape(&executable.to_string_lossy());
     let abacus_home = xml_escape(&paths.root.to_string_lossy());
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -555,12 +607,12 @@ unsafe fn libc_getuid() -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn install_service(paths: &AbacusPaths) -> Result<()> {
+fn install_service(paths: &AbacusPaths, executable: &Path) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is unavailable")?;
     let directory = home.join(".config/systemd/user");
     fs::create_dir_all(&directory)?;
     let path = directory.join("abacus-agent.service");
-    let executable = systemd_escape(&std::env::current_exe()?.to_string_lossy());
+    let executable = systemd_escape(&executable.to_string_lossy());
     let abacus_home = systemd_escape(&paths.root.to_string_lossy());
     let content = format!(
         "[Unit]\nDescription=Abacus Agent scheduler\n\n[Service]\nExecStart=\"{executable}\" cron daemon\nEnvironment=\"ABACUS_HOME={abacus_home}\"\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
@@ -587,8 +639,7 @@ fn uninstall_service(_paths: &AbacusPaths) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn install_service(paths: &AbacusPaths) -> Result<()> {
-    let executable = std::env::current_exe()?;
+fn install_service(paths: &AbacusPaths, executable: &Path) -> Result<()> {
     let command = format!("\\\"{}\\\" cron daemon", executable.display());
     let status = std::process::Command::new("schtasks")
         .args(["/Create", "/F", "/SC", "ONLOGON", "/TN", "Abacus Agent", "/TR", &command])
@@ -612,7 +663,7 @@ fn uninstall_service(_paths: &AbacusPaths) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn install_service(_paths: &AbacusPaths) -> Result<()> {
+fn install_service(_paths: &AbacusPaths, _executable: &Path) -> Result<()> {
     bail!("service installation is unsupported on this platform")
 }
 
@@ -706,5 +757,55 @@ mod tests {
         let claimed = store.claim_due(Utc::now()).unwrap();
         assert_eq!(claimed[0].id, job.id);
         assert!(store.claim_due(Utc::now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_replaced_program_is_started_from_where_it_was() {
+        let directory = tempdir().unwrap();
+        let program = directory.path().join("abacus");
+        let marked = directory.path().join("abacus (deleted)");
+        assert_eq!(replaced_in_place(marked.clone()), program);
+        assert_eq!(replaced_in_place(program.clone()), program);
+        // A file that is really called that.
+        fs::write(&marked, "").unwrap();
+        assert_eq!(replaced_in_place(marked.clone()), marked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_in_the_nix_store_is_started_through_its_profile() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = root.join("store");
+        let [old, new] = ["1-abacus", "2-abacus"].map(|version| {
+            let bin = store.join(version).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join("abacus"), version).unwrap();
+            bin.join("abacus")
+        });
+        let profile = root.join("profile");
+        let link = profile.join("bin/abacus");
+        let lasting = |current: &Path, started_as: &Path, on_path: &[&Path]| {
+            let on_path = on_path.iter().map(|path| path.to_path_buf());
+            lasting_path(current.to_owned(), Some(started_as.to_owned()), on_path, |path| path.starts_with(&store))
+        };
+        let typed = Path::new("abacus");
+
+        symlink(store.join("1-abacus"), &profile).unwrap();
+        assert_eq!(lasting(&old, typed, &[&old, &link]), link, "installed from a shell");
+        assert_eq!(lasting(&old, &link, &[]), link, "installed by its full path");
+        assert_eq!(lasting(&old, &old, &[&old]), old, "`nix run`: no profile has it");
+
+        // An upgrade under a running daemon, which systemd started by the link.
+        fs::remove_file(&profile).unwrap();
+        symlink(store.join("2-abacus"), &profile).unwrap();
+        assert_eq!(lasting(&old, &link, &[]), link);
+        assert_eq!(link.canonicalize().unwrap(), new);
+        assert_eq!(lasting(&old, typed, &[&link]), old, "another version on PATH is not this one");
+
+        let elsewhere = root.join("bin/abacus");
+        assert_eq!(lasting(&elsewhere, &link, &[&link]), elsewhere, "not in the store");
     }
 }

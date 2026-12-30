@@ -283,7 +283,7 @@ fn managed_elsewhere(directory: &Path) -> bool {
 }
 
 /// A binary installed into the read-only Nix store.
-fn in_nix_store(directory: &Path) -> bool {
+pub(crate) fn in_nix_store(directory: &Path) -> bool {
     directory.starts_with("/nix/store")
 }
 
