@@ -86,6 +86,14 @@ nix run github:empero-org/abacus
 nix profile install github:empero-org/abacus
 ```
 
+These commands follow `main`. To pin a release, append a release tag that
+includes Nix support in place of `<release-tag>`:
+
+```sh
+nix run github:empero-org/abacus/<release-tag>
+nix profile install github:empero-org/abacus/<release-tag>
+```
+
 </details>
 
 ## Your first five minutes

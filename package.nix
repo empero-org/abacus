@@ -28,6 +28,9 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   cargoLock.lockFile = ./Cargo.lock;
 
+  # Tests run separately through the flake's checks.
+  doCheck = false;
+
   nativeBuildInputs = [ installShellFiles ];
 
   nativeCheckInputs = [

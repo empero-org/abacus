@@ -65,7 +65,9 @@
       checks = forAllSystems (
         { system, ... }:
         {
-          abacus = self.packages.${system}.abacus;
+          abacus = self.packages.${system}.abacus.overrideAttrs (_: {
+            doCheck = true;
+          });
         }
       );
     };

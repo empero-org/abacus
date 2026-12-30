@@ -161,6 +161,11 @@ pub async fn run(desktop: bool, check: bool) -> Result<()> {
     }
 
     if nix_store {
+        if desktop {
+            bail!(
+                "Abacus is installed in the Nix store, which does not manage the desktop app; download the desktop installer from https://github.com/empero-org/abacus-desktop/releases/latest."
+            );
+        }
         bail!("Abacus is installed in the Nix store; update it with Nix instead.");
     }
 
