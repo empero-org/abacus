@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.7 — 2026-12-30
+
+- **Long sessions no longer freeze the computer.** The first message after
+  resuming a session, and every sync, read its whole training trace into memory.
+  In a long session that is gigabytes, enough to stall a laptop until the system
+  killed something. Now only the last record is read to continue a trace, and
+  sync reads only the newest 64 MiB, which is all it uploads.
+- **Scheduled jobs survive an upgrade.** The service and the jobs it starts used
+  the path of the running program. After `abacus update` on Linux, or once Nix
+  had cleaned up the old version, that path led nowhere and no job could start.
+  With Nix, install Abacus in a profile and run `abacus cron install` once more.
+- **Install with Nix.** `nix run github:empero-org/abacus`, or
+  `nix profile install` to keep it. An Abacus in the Nix store leaves updating to
+  Nix.
+
+Thanks to @lillycham, who wrote the Nix package.
+
 ## 0.8.6 — 2026-12-27
 
 A polish release: a turn can no longer hang, Stop means stop, and every edit can
