@@ -55,3 +55,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+
+  # What `nix run github:empero-org/abacus` builds, and the tests in Nix's
+  # sandbox. Skipped when a release calls this file: a release ships nothing
+  # built by Nix, and must not wait for it.
+  nix:
+    if: ${{ !inputs.os }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v32
+      # Every system is evaluated; only this machine's is built.
+      - run: nix flake check --no-build --all-systems --no-update-lock-file
+      - run: nix build --no-link --print-build-logs .#checks.x86_64-linux.abacus
