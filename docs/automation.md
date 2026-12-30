@@ -79,5 +79,9 @@ tool list, and the model's reply, including reasoning when the provider exposes
 it. The files are meant for fine-tuning and never leave your machine unless you
 use sync. Turn tracing off with **Training traces** in `/config`.
 
+To stay small, most lines hold only what changed since the line before, as
+`messages_delta` in place of `messages`. Train on a copy made with `abacus pull`,
+which writes every request out in full.
+
 `abacus pull ./traces` copies every trace into `./traces`. `abacus pull all` also
 rebuilds traces from every saved session on the machine.

@@ -22,6 +22,13 @@
 //! continuation, and a session that is never cleanly finished still leaves
 //! usable data behind.
 //!
+//! A request repeats nearly all of the one before it, so most records hold only
+//! what changed: instead of `messages` they have `messages_delta`, a list in
+//! which `[from, to]` stands for those messages of the record on the line
+//! before, and an object is a new message. Saving every request whole made the
+//! trace of one long session gigabytes. `abacus pull` writes every record whole
+//! again, which is the form to train on.
+//!
 //! `source` distinguishes a live capture from one rebuilt out of a saved
 //! session by `abacus pull all`. Records written before the field existed
 //! (schema version 1) are all live, since reconstruction did not exist then —
@@ -32,18 +39,18 @@
 //! `[trace] enabled = false` or the `/config` row turns them off.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// Schema version, so a later reader can tell what it is looking at. Version 2
 /// added `source`, distinguishing a live capture from one rebuilt after the
-/// fact out of a saved session.
-pub const TRACE_VERSION: u32 = 2;
+/// fact out of a saved session. Version 3 added `messages_delta`.
+pub const TRACE_VERSION: u32 = 3;
 
 /// One model call: what was asked, and what came back.
 #[derive(Debug, Serialize)]
@@ -61,12 +68,25 @@ struct Record<'a> {
     step: u64,
     /// Workflow mode in force for this call — AUTO, PLAN, or BUILD.
     mode: &'a str,
-    /// Exactly what was sent, system messages and all.
-    messages: &'a [Value],
+    /// Exactly what was sent, system messages and all...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages: Option<&'a [Value]>,
+    /// ...or how it differs from what the record before this one sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages_delta: Option<Vec<Part<'a>>>,
     /// Tool schemas offered, by name. The full schemas are large and identical
     /// across a session; the names are what a sample needs to be interpretable.
     tools: Vec<&'a str>,
     completion: Completion<'a>,
+}
+
+/// One entry of `messages_delta`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Part<'a> {
+    /// The previous record's messages from the first index up to the second.
+    Kept([usize; 2]),
+    New(&'a Value),
 }
 
 #[derive(Debug, Serialize)]
@@ -114,9 +134,22 @@ struct Inner {
     path: PathBuf,
     /// The last record's number, once something has asked for it.
     step: Option<u64>,
+    /// What this writer last wrote, for the next record to build on.
+    last: Option<Last>,
     /// Set once a write fails, so a broken trace reports once and then stops
     /// trying rather than failing on every call.
     broken: bool,
+}
+
+struct Last {
+    messages: Vec<Value>,
+    /// Where its line ends in the file.
+    end: u64,
+    /// How many bytes of deltas may follow before the next whole record. As
+    /// many as the last whole one took: the file stays within a few times the
+    /// size of the conversation, and a damaged or cut-off line costs no more
+    /// than the records up to the next whole one.
+    room: usize,
 }
 
 impl TraceWriter {
@@ -130,7 +163,7 @@ impl TraceWriter {
             .append(true)
             .open(&path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        Ok(Self { inner: Arc::new(Mutex::new(Inner { file, path, step: None, broken: false })) })
+        Ok(Self { inner: Arc::new(Mutex::new(Inner { file, path, step: None, last: None, broken: false })) })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -151,7 +184,11 @@ impl TraceWriter {
         }
         let step = inner.last_step() + 1;
         inner.step = Some(step);
-        let record = Record {
+        let length = inner.file.metadata().map(|file| file.len()).ok();
+        // Only onto the line directly before: if another process has written to
+        // this trace since, the record is written whole.
+        let last = inner.last.take().filter(|last| Some(last.end) == length);
+        let mut record = Record {
             version: TRACE_VERSION,
             timestamp: chrono::Utc::now().to_rfc3339(),
             session: sample.session,
@@ -159,7 +196,8 @@ impl TraceWriter {
             source: "live",
             step,
             mode: sample.mode,
-            messages: sample.messages,
+            messages: None,
+            messages_delta: last.as_ref().and_then(|last| delta(&last.messages, sample.messages)),
             tools: sample
                 .tools
                 .iter()
@@ -186,9 +224,24 @@ impl TraceWriter {
             },
         };
         let mut line = serde_json::to_vec(&record).context("could not encode trace record")?;
+        let room = last.map_or(0, |last| last.room);
+        let room = if record.messages_delta.is_some() && line.len() <= room {
+            room - line.len()
+        } else {
+            (record.messages, record.messages_delta) = (Some(sample.messages), None);
+            line = serde_json::to_vec(&record).context("could not encode trace record")?;
+            line.len()
+        };
         line.push(b'\n');
         match inner.file.write_all(&line).and_then(|()| inner.file.flush()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                inner.last = length.map(|length| Last {
+                    messages: sample.messages.to_vec(),
+                    end: length + line.len() as u64,
+                    room,
+                });
+                Ok(())
+            }
             Err(error) => {
                 inner.broken = true;
                 Err(error).with_context(|| format!("could not write {}", inner.path.display()))
@@ -211,9 +264,9 @@ impl Inner {
     }
 }
 
-/// The number of the last whole record in `trace`, read from its end: every
-/// record repeats the conversation so far, so a long session's trace runs to
-/// gigabytes. A last line cut short by a crash is passed over.
+/// The number of the last record in `trace`, read from its end: a long
+/// session's trace can run to gigabytes. A last line cut short by a crash is
+/// passed over.
 fn last_step(trace: &mut (impl Read + Seek)) -> std::io::Result<u64> {
     #[derive(Deserialize)]
     struct Numbered {
@@ -251,6 +304,90 @@ fn line_start(trace: &mut (impl Read + Seek), end: u64) -> std::io::Result<u64> 
     Ok(0)
 }
 
+/// How `messages` differ from the `previous` ones, or `None` when they share
+/// nothing. More than the start is shared: older tool results are shortened in
+/// place as a session goes on, and what follows them stays the same.
+fn delta<'a>(previous: &[Value], messages: &'a [Value]) -> Option<Vec<Part<'a>>> {
+    let mut parts = Vec::new();
+    let mut next = 0;
+    for message in messages {
+        let Some(skipped) = previous[next..].iter().position(|earlier| earlier == message) else {
+            parts.push(Part::New(message));
+            continue;
+        };
+        let from = next + skipped;
+        next = from + 1;
+        match parts.last_mut() {
+            Some(Part::Kept([_, to])) if *to == from => *to = next,
+            _ => parts.push(Part::Kept([from, next])),
+        }
+    }
+    parts.iter().any(|part| matches!(part, Part::Kept(_))).then_some(parts)
+}
+
+/// The messages a `messages_delta` stands for, given the previous record's.
+/// `None` if it does not fit them.
+fn apply_delta(previous: &[Value], delta: Value) -> Option<Vec<Value>> {
+    let Value::Array(parts) = delta else { return None };
+    let mut messages = Vec::new();
+    for part in parts {
+        if part.is_array() {
+            let [from, to]: [usize; 2] = serde_json::from_value(part).ok()?;
+            messages.extend_from_slice(previous.get(from..to)?);
+        } else {
+            messages.push(part);
+        }
+    }
+    Some(messages)
+}
+
+/// Hand every record of `trace` to `each` as one line of JSON, with its
+/// messages whole. Lines from before deltas, or that are no record at all, are
+/// handed over as they are. A delta without the record it builds on is left
+/// out: a synced trace can start with a few, because sync carries only the
+/// newest part of a long one.
+fn whole_records(mut trace: impl BufRead, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Head {
+        version: u32,
+        step: u64,
+    }
+
+    let mut last: Option<(u64, Vec<Value>)> = None;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if trace.read_until(b'\n', &mut line).context("could not read a trace")? == 0 {
+            return Ok(());
+        }
+        let text = line.trim_ascii();
+        if text.is_empty() {
+            continue;
+        }
+        let before = last.take();
+        let head = serde_json::from_slice::<Head>(text).ok().filter(|head| head.version >= 3);
+        let (Some(head), Ok(mut record)) = (head, serde_json::from_slice::<Map<String, Value>>(text)) else {
+            each(text)?;
+            continue;
+        };
+        if let Some(delta) = record.remove("messages_delta") {
+            let Some(messages) = before
+                .filter(|(step, _)| step + 1 == head.step)
+                .and_then(|(_, previous)| apply_delta(&previous, delta))
+            else {
+                continue;
+            };
+            record.insert("messages".into(), Value::Array(messages));
+            each(&serde_json::to_vec(&record).context("could not encode trace record")?)?;
+        } else {
+            each(text)?;
+        }
+        if let Some(Value::Array(messages)) = record.remove("messages") {
+            last = Some((head.step, messages));
+        }
+    }
+}
+
 /// Rebuild trace records from a saved session transcript.
 ///
 /// A session file stores the *conversation*, not the requests that produced it,
@@ -262,25 +399,25 @@ fn line_start(trace: &mut (impl Read + Seek), end: u64) -> std::io::Result<u64> 
 ///
 /// One record per assistant message: everything before it is the prompt, and it
 /// is the correct continuation — the same shape a live trace produces.
-pub fn records_from_session(session: &Value) -> Vec<Value> {
-    let Some(messages) = session["messages"].as_array() else {
-        return Vec::new();
-    };
+///
+/// One at a time, because together they are far larger than the session: each
+/// repeats the conversation up to it.
+pub fn records_from_session(session: &Value) -> impl Iterator<Item = Value> {
+    let messages = session["messages"].as_array().map_or(&[][..], Vec::as_slice);
     let id = session["id"].as_str().unwrap_or("unknown");
     let model = session["model"].as_str().unwrap_or("unknown");
     let timestamp = session["updated_at"].as_str().unwrap_or_default();
 
-    let mut records = Vec::new();
     let mut step = 0u64;
-    for (index, message) in messages.iter().enumerate() {
+    messages.iter().enumerate().filter_map(move |(index, message)| {
         if message["role"] != "assistant" {
-            continue;
+            return None;
         }
         // An assistant message with neither text nor a call teaches nothing.
         let content = message["content"].as_str().unwrap_or_default();
         let calls = message["tool_calls"].as_array();
         if content.trim().is_empty() && calls.is_none_or(|calls| calls.is_empty()) {
-            continue;
+            return None;
         }
         step += 1;
         let tool_calls = calls
@@ -304,7 +441,7 @@ pub fn records_from_session(session: &Value) -> Vec<Value> {
         if !tool_calls.is_empty() {
             completion["tool_calls"] = json!(tool_calls);
         }
-        records.push(json!({
+        Some(json!({
             "version": TRACE_VERSION,
             "timestamp": timestamp,
             "session": id,
@@ -315,9 +452,8 @@ pub fn records_from_session(session: &Value) -> Vec<Value> {
             "messages": crate::compaction::without_markers(&messages[..index]),
             "tools": [],
             "completion": completion,
-        }));
-    }
-    records
+        }))
+    })
 }
 
 /// Rebuild traces for every saved session under `sessions_root`, skipping any
@@ -362,13 +498,9 @@ pub fn pull_sessions(
             if already.contains(&name) {
                 continue;
             }
-            let records = records_from_session(&session);
-            let mut body = Vec::new();
-            for record in &records {
-                body.extend_from_slice(&serde_json::to_vec(record)?);
-                body.push(b'\n');
-            }
-            pulled.push(place(destination, name, records.len(), &body)?);
+            pulled.push(place(destination, name, |each| {
+                records_from_session(&session).try_for_each(|record| each(&serde_json::to_vec(&record)?))
+            })?);
         }
     }
     pulled.sort_by(|a, b| a.name.cmp(&b.name));
@@ -397,25 +529,60 @@ pub struct PullEntry {
     pub outcome: Pulled,
 }
 
-/// Put a trace of `records` records at `directory/name` unless the same bytes
-/// are already there, and say what that took. One that records nothing is not
-/// written: it is not useful as training data.
-fn place(directory: &Path, name: String, records: usize, body: &[u8]) -> Result<PullEntry> {
+/// Put the trace that `records` hands over, one record at a time, at
+/// `directory/name`, and say what that took. It is compared with what is there
+/// as it arrives and written from the first difference on, so a trace of any
+/// size is never held in memory. One that records nothing is not written: it is
+/// not useful as training data.
+fn place(
+    directory: &Path,
+    name: String,
+    records: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
+) -> Result<PullEntry> {
     let into = directory.join(&name);
-    let outcome = match std::fs::read(&into) {
-        _ if records == 0 => Pulled::Empty,
-        Ok(existing) if existing == body => Pulled::Unchanged,
-        Ok(_) => Pulled::Updated,
-        Err(_) => Pulled::Copied,
+    let existed = into.exists();
+    let mut file: Option<File> = None;
+    let (mut count, mut bytes, mut changed) = (0, 0_u64, false);
+    let mut add = |record: &[u8]| -> std::io::Result<()> {
+        let file = match &mut file {
+            Some(file) => file,
+            None => file.insert(OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&into)?),
+        };
+        let line = [record, b"\n"].concat();
+        if !changed {
+            let mut there = vec![0_u8; line.len()];
+            changed = file.read_exact(&mut there).is_err() || there != line;
+            if changed {
+                file.set_len(bytes)?;
+                file.seek(SeekFrom::Start(bytes))?;
+            }
+        }
+        if changed {
+            file.write_all(&line)?;
+        }
+        count += 1;
+        bytes += line.len() as u64;
+        Ok(())
     };
-    if matches!(outcome, Pulled::Updated | Pulled::Copied) {
-        std::fs::write(&into, body).with_context(|| format!("could not write {}", into.display()))?;
+    let could_not_write = || format!("could not write {}", into.display());
+    records(&mut |record| add(record).with_context(could_not_write))?;
+    if let Some(file) = &file
+        && file.metadata().with_context(could_not_write)?.len() != bytes
+    {
+        file.set_len(bytes).with_context(could_not_write)?;
+        changed = true;
     }
-    Ok(PullEntry { name, records, bytes: body.len() as u64, outcome })
+    let outcome = match (count, changed, existed) {
+        (0, ..) => Pulled::Empty,
+        (_, false, _) => Pulled::Unchanged,
+        (_, true, true) => Pulled::Updated,
+        (_, true, false) => Pulled::Copied,
+    };
+    Ok(PullEntry { name, records: count, bytes, outcome })
 }
 
-/// Copy every trace from `source` into `destination`, leaving the originals
-/// exactly where they are.
+/// Copy every trace from `source` into `destination` with its records whole
+/// (see [`whole_records`]), leaving the originals exactly where they are.
 ///
 /// Copies rather than moves on purpose: the traces directory is the running
 /// record of this machine's sessions, and a live session may be appending to a
@@ -446,15 +613,12 @@ pub fn pull(source: &Path, destination: &Path) -> Result<Vec<PullEntry>> {
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        let contents = match std::fs::read(&path) {
-            Ok(contents) => contents,
-            // A file that vanished or is unreadable is reported as empty rather
-            // than aborting a pull that has already copied others.
-            Err(_) => continue,
+        // A file that vanished or is unreadable is passed over rather than
+        // aborting a pull that has already copied others.
+        let Ok(trace) = File::open(&path) else {
+            continue;
         };
-        let records =
-            contents.split(|byte| *byte == b'\n').filter(|line| !line.iter().all(u8::is_ascii_whitespace)).count();
-        pulled.push(place(&target, name.to_owned(), records, &contents)?);
+        pulled.push(place(&target, name.to_owned(), |each| whole_records(BufReader::new(trace), each))?);
     }
     pulled.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(pulled)
@@ -508,7 +672,7 @@ mod tests {
                 {"role":"assistant","content":"It is a main function."}
             ]
         });
-        let records = records_from_session(&session);
+        let records: Vec<Value> = records_from_session(&session).collect();
         assert_eq!(records.len(), 2);
 
         // First sample: prompt is everything before the call.
@@ -536,7 +700,7 @@ mod tests {
                 {"role":"assistant","content":"real answer"}
             ]
         });
-        assert_eq!(records_from_session(&session).len(), 1);
+        assert_eq!(records_from_session(&session).count(), 1);
     }
 
     /// A rebuilt prompt is the history as the model saw it, which never held
@@ -554,7 +718,7 @@ mod tests {
                 {"role":"assistant","content":"Done."}
             ]
         });
-        let records = records_from_session(&session);
+        let records: Vec<Value> = records_from_session(&session).collect();
         let prompt = records[0]["messages"].as_array().unwrap();
         assert_eq!(prompt.len(), 3);
         assert!(prompt.iter().all(|message| message.get("compacted").is_none()));
@@ -761,6 +925,139 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["step"].as_u64().unwrap())
             .collect();
         assert_eq!(steps, vec![1, 2]);
+    }
+
+    fn write_messages(writer: &TraceWriter, messages: &[Value]) {
+        writer
+            .record(Sample {
+                session: "session-1",
+                model: "test-model",
+                mode: "BUILD",
+                messages,
+                tools: &[],
+                content: "done",
+                reasoning: "",
+                tool_calls: &[],
+                cancelled: false,
+            })
+            .unwrap();
+    }
+
+    fn message(role: &str, number: usize, size: usize) -> Value {
+        json!({"role": role, "content": format!("{number} {}", "x".repeat(size))})
+    }
+
+    fn read_whole(trace: &[u8]) -> Vec<Value> {
+        let mut records = Vec::new();
+        whole_records(trace, |record| {
+            records.push(serde_json::from_slice(record)?);
+            Ok(())
+        })
+        .unwrap();
+        records
+    }
+
+    /// Every request used to be saved whole, so a long session's trace grew
+    /// with the square of its length.
+    #[test]
+    fn a_long_conversation_is_saved_small_and_read_back_whole() {
+        let dir = tempdir().unwrap();
+        let mut writer = TraceWriter::open(dir.path(), "session-1").unwrap();
+        let mut messages = vec![message("system", 0, 2_000)];
+        let mut sent = Vec::new();
+        for step in 1..=300 {
+            messages.push(message("assistant", step, 100));
+            messages.push(message("tool", step, 2_000));
+            // An older tool result is shortened where it stands...
+            if let Some(old) = messages.len().checked_sub(21).filter(|&old| messages[old]["role"] == "tool") {
+                messages[old]["content"] = json!(format!("{step} shortened"));
+            }
+            // ...the conversation is compacted, and the session is resumed.
+            if step == 200 {
+                messages.splice(1..351, [message("system", step, 500)]);
+            }
+            if step == 250 {
+                writer = TraceWriter::open(dir.path(), "session-1").unwrap();
+            }
+            write_messages(&writer, &messages);
+            sent.push(messages.clone());
+        }
+
+        let saved = std::fs::read(writer.path()).unwrap();
+        let whole: usize = sent.iter().map(|messages| serde_json::to_vec(messages).unwrap().len()).sum();
+        assert!(saved.len() * 5 < whole, "{} bytes saved for {whole} bytes of requests", saved.len());
+        let records = read_whole(&saved);
+        assert_eq!(records.len(), sent.len());
+        for (index, (record, messages)) in records.iter().zip(&sent).enumerate() {
+            assert_eq!(record["step"], index as u64 + 1);
+            assert_eq!(record["messages"].as_array(), Some(messages), "step {}", index + 1);
+            assert!(record.get("messages_delta").is_none());
+            assert_eq!(record["completion"]["content"], "done");
+        }
+
+        // A pull is what goes into training, so it is whole on disk as well.
+        let out = tempdir().unwrap();
+        assert_eq!(pull(dir.path(), out.path()).unwrap()[0].records, sent.len());
+        let copy = std::fs::read(out.path().join("session-1.jsonl")).unwrap();
+        assert_eq!(copy.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).count(), sent.len());
+        assert!(!String::from_utf8(copy).unwrap().contains("messages_delta"));
+        assert_eq!(pull(dir.path(), out.path()).unwrap()[0].outcome, Pulled::Unchanged);
+    }
+
+    /// A delta only ever builds on the line before it, so a second process
+    /// writing to the same trace cannot make it mean something else.
+    #[test]
+    fn a_record_after_another_writers_is_whole() {
+        let dir = tempdir().unwrap();
+        let (one, two) =
+            (TraceWriter::open(dir.path(), "session-1").unwrap(), TraceWriter::open(dir.path(), "session-1").unwrap());
+        let messages = [message("system", 0, 1_000), message("user", 1, 10)];
+        for writer in [&one, &two, &one, &one] {
+            write_messages(writer, &messages);
+        }
+        let saved = std::fs::read_to_string(one.path()).unwrap();
+        let whole: Vec<bool> = saved.lines().map(|line| line.contains("\"messages\":")).collect();
+        assert_eq!(whole, [true, true, true, false]);
+        assert!(read_whole(saved.as_bytes()).iter().all(|record| record["messages"] == json!(messages)));
+    }
+
+    #[test]
+    fn a_delta_cut_off_from_its_record_is_left_out_and_older_lines_are_kept() {
+        let dir = tempdir().unwrap();
+        let writer = TraceWriter::open(dir.path(), "session-1").unwrap();
+        let messages = [message("system", 0, 1_000), message("user", 1, 10)];
+        for _ in 0..3 {
+            write_messages(&writer, &messages);
+        }
+        let saved = std::fs::read_to_string(writer.path()).unwrap();
+        let (whole, deltas) = saved.split_once('\n').unwrap();
+        assert_eq!(read_whole(deltas.as_bytes()).len(), 0);
+        assert_eq!(read_whole(format!("{deltas}{whole}\n").as_bytes()).len(), 1);
+
+        let older = "{\"version\":2,\"step\":1,\"messages\":[]}\n{\"version\":2,\"st\n";
+        let mut kept = String::new();
+        whole_records(format!("{older}\n{whole}\n").as_bytes(), |record| {
+            kept.push_str(std::str::from_utf8(record)?);
+            kept.push('\n');
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(kept, format!("{older}{whole}\n"));
+    }
+
+    /// A copy from somewhere else is made to match, whichever way it differs.
+    #[test]
+    fn a_pulled_copy_that_differs_is_made_to_match() {
+        let (home, out) = (tempdir().unwrap(), tempdir().unwrap());
+        let writer = TraceWriter::open(home.path(), "session-1").unwrap();
+        write_one(&writer, "first");
+        let original = std::fs::read_to_string(writer.path()).unwrap();
+        let copy = out.path().join("session-1.jsonl");
+        for other in [format!("{original}more\n"), "different\n".repeat(200), String::new()] {
+            std::fs::write(&copy, other).unwrap();
+            assert_eq!(pull(home.path(), out.path()).unwrap()[0].outcome, Pulled::Updated);
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
+        }
     }
 
     /// Counts what is read from a trace.
