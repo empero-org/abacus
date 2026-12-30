@@ -337,7 +337,43 @@ impl Hashes {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORBID_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Guard a test's async runtime thread so session/trace disk or hashing work
+/// running directly on it fails immediately rather than relying on wall-clock
+/// stall measurements.
+#[cfg(test)]
+pub(crate) struct BlockingGuard(bool);
+
+#[cfg(test)]
+impl BlockingGuard {
+    pub(crate) fn forbid_on_this_thread() -> Self {
+        Self(FORBID_BLOCKING.replace(true))
+    }
+
+    pub(crate) fn allow_on_this_thread() -> Self {
+        Self(FORBID_BLOCKING.replace(false))
+    }
+}
+
+#[cfg(test)]
+impl Drop for BlockingGuard {
+    fn drop(&mut self) {
+        FORBID_BLOCKING.set(self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_off_runtime(operation: &str) {
+    assert!(!FORBID_BLOCKING.get(), "{operation} ran on the async runtime thread");
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
+    #[cfg(test)]
+    assert_off_runtime("sha256_hex");
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -562,6 +598,8 @@ pub enum Local {
 }
 
 pub fn inspect(entry: &LocalEntry, record: Option<&SessionRecord>) -> Result<Local> {
+    #[cfg(test)]
+    assert_off_runtime("inspect");
     if let Some(record) = record
         && let Some(saved) = &record.fingerprint
         && saved.vouches_for(&Fingerprint::take(&entry.path, &entry.trace))

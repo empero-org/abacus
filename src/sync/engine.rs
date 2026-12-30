@@ -1033,6 +1033,8 @@ async fn upload<R: Remote>(remote: &R, entry: LocalEntry, plan: UploadPlan, forc
 }
 
 fn read_for_upload(entry: &LocalEntry) -> Result<(Value, Vec<u8>)> {
+    #[cfg(test)]
+    crate::sync_state::assert_off_runtime("read_for_upload");
     let content = std::fs::read(&entry.path).with_context(|| format!("could not read {}", entry.path.display()))?;
     let document: Value = serde_json::from_slice(&content).context("invalid session file")?;
     if document["id"].as_str() != Some(entry.id.to_string().as_str()) {
@@ -1078,6 +1080,8 @@ fn write_revision(
     trace: Option<&[u8]>,
     existing: Option<&LocalEntry>,
 ) -> Result<Written> {
+    #[cfg(test)]
+    crate::sync_state::assert_off_runtime("write_revision");
     let session = Session::deserialize(document).context("the server sent a session this version cannot read")?;
     let target = SessionStore::new(paths, session.workspace.clone()).path(session.id);
     let trace_target = trace_path(paths, &session.id);
@@ -1112,6 +1116,8 @@ async fn inspect_off(entry: LocalEntry, record: Option<SessionRecord>) -> Result
 
 /// Keep a local copy under a new id, next to the original, with its trace.
 fn fork(paths: &AbacusPaths, entry: &LocalEntry, mut document: Value, suffix: Option<&str>) -> Result<LocalEntry> {
+    #[cfg(test)]
+    crate::sync_state::assert_off_runtime("fork");
     if !document.is_object() {
         bail!("session file {} is not a session", entry.path.display());
     }
@@ -1253,6 +1259,7 @@ pub(crate) mod tests {
                 (None, Precondition::Revision(_)) => return Err(SyncError::Conflict(None)),
             };
             inner.change += 1;
+            let _allow = crate::sync_state::BlockingGuard::allow_on_this_thread();
             let meta = SessionMeta {
                 id: id.to_owned(),
                 title: document["title"].as_str().unwrap_or_default().to_owned(),
@@ -1924,87 +1931,27 @@ pub(crate) mod tests {
         assert_eq!(device.reconcile(&server).await.pushed, 1);
     }
 
-    /// Checking, reading, hashing and installing a large session is seconds of
-    /// disk and CPU. It runs off the runtime: on a worker it holds up every
+    /// Checking, reading, hashing and installing a session is blocking disk and
+    /// CPU work. It runs off the runtime: on a worker it would hold up every
     /// task queued behind it, and a pass abandoned at exit could not stop until
     /// it was done.
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "timing on Windows is dominated by its 15.6 ms timer and scheduler noise; Linux and macOS cover this"
-    )]
-    #[cfg_attr(
-        all(target_os = "linux", target_arch = "aarch64"),
-        ignore = "arm64 Linux CI machines stall a thread for a second at times with no syscall behind it; x86_64 Linux covers this"
-    )]
     fn large_sessions_are_read_hashed_and_written_off_the_runtime() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicU64;
-
         let server = FakeServer::default();
         let (laptop, desktop) = (Device::new(), Device::new());
         let session = laptop.session(&["big"]);
-        // Noise, which no shortcut makes quick to hash.
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        let trace: Vec<u8> = (0..8 * 1024 * 1024)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                (seed >> 24) as u8
-            })
-            .collect();
+        let trace = vec![b'x'; 64 * 1024];
         std::fs::write(trace_path(&laptop.paths, &session.id), &trace).unwrap();
 
-        // What hashing it once costs on this machine, done where it is seen.
-        let started = Instant::now();
-        assert!(!sha256_hex(&trace).is_empty());
-        let work = started.elapsed();
-        if work < Duration::from_millis(40) {
-            // An optimised build hashes this too fast for a stall to show.
-            eprintln!("skipped: hashing the trace takes only {work:?} here");
-            return;
-        }
-
-        // One thread runs everything, so work done on it stops the ticker,
-        // which stands for everything else the runtime runs.
+        // One thread drives the whole runtime, so marking it forbidden ensures
+        // every blocking disk or hash call must hop to `spawn_blocking`.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (idle, longest) = runtime.block_on(async {
-            let worst = Arc::new(AtomicU64::new(0));
-            let ticking = worst.clone();
-            let ticker = tokio::spawn(async move {
-                let mut last = Instant::now();
-                loop {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                    let now = Instant::now();
-                    ticking.fetch_max(now.duration_since(last).as_micros() as u64, Ordering::Relaxed);
-                    last = now;
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            // The gap the ticker shows with nothing in its way: about 1 ms on
-            // Linux, the 15.6 ms timer tick on Windows.
-            worst.store(0, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let idle = Duration::from_micros(worst.swap(0, Ordering::Relaxed));
+        runtime.block_on(async {
+            let _forbid = crate::sync_state::BlockingGuard::forbid_on_this_thread();
             assert_eq!(laptop.push(&server, false).await.pushed, 1);
-            // The fake server never waits, so give the ticker its turn to
-            // see how long it was kept waiting.
-            tokio::time::sleep(Duration::from_millis(5)).await;
             assert_eq!(desktop.pull(&server, 10).await.pulled, 1);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            ticker.abort();
-            (idle, Duration::from_micros(worst.load(Ordering::Relaxed)))
         });
         assert_eq!(std::fs::read(trace_path(&desktop.paths, &session.id)).unwrap(), trace);
-        if work < idle * 4 {
-            eprintln!("skipped: hashing takes {work:?}, too close to this timer's {idle:?} tick to tell a stall");
-            return;
-        }
-        assert!(
-            longest < idle + work / 2,
-            "the runtime was held for {longest:?}; hashing the trace once takes {work:?} (idle tick {idle:?})"
-        );
     }
 
     #[test]
