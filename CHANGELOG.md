@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.8 — 2026-12-31
+
+- **Training traces stay small.** Each model call used to save the whole
+  conversation again, so the trace of one long session reached 2.4 GB. Most
+  records now hold only what changed since the one before. Traces already on
+  disk are left as they are.
+- **Train on a copy made with `abacus pull`.** It writes every request out in
+  full, as before. A script that reads `~/.abacus/traces` directly has to handle
+  `messages_delta`, which most records now have in place of `messages`.
+- `abacus pull` no longer loads whole traces into memory.
+
 ## 0.8.7 — 2026-12-30
 
 - **Long sessions no longer freeze the computer.** The first message after
